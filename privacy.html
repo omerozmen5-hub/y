@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ytauto – Privacy policy</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1f2328; }
+  h1 { font-size: 1.8em; margin-bottom: 0.2em; }
+  h2 { font-size: 1.2em; margin-top: 1.8em; }
+  a { color: #0969da; }
+  .muted { color: #59636e; }
+  footer { margin-top: 3em; font-size: 0.9em; color: #59636e; border-top: 1px solid #d1d9e0; padding-top: 1em; }
+</style>
+</head>
+<body>
+<h1>Privacy policy</h1>
+<p class="muted">ytauto · Last updated: 15 December 2026</p>
+
+<h2>Summary</h2>
+<p>ytauto is a personal tool used only by the owner of one YouTube channel to upload videos to that channel. It does not collect, sell or share personal data of anyone else.</p>
+
+<h2>Google account data ytauto uses</h2>
+<p>The channel owner signs in with Google once and allows these permissions (OAuth scopes):</p>
+<ul>
+  <li><code>https://www.googleapis.com/auth/youtube.upload</code> – to upload videos to the owner's channel;</li>
+  <li><code>https://www.googleapis.com/auth/youtube</code> – to set the thumbnails of uploaded videos and to read the owner's own channel details (for example the channel name).</li>
+</ul>
+<p>ytauto does not read, store or use any other Google account data, and it does not access other users' accounts.</p>
+
+<h2>How the data is stored</h2>
+<ul>
+  <li>The sign-in token is stored only as an encrypted secret in the owner's GitHub repository (GitHub Actions secrets). It is used only to make the uploads described above.</li>
+  <li>The titles and topics of published videos are kept in the repository (<code>data/history.json</code>) so that topics are not repeated.</li>
+  <li>No cookies, analytics or tracking are used by ytauto or by this website.</li>
+</ul>
+
+<h2>Sharing with third parties</h2>
+<p>ytauto does not sell or share personal data. To make a video it sends only non-personal content to these services: the video topic and script to the Google Gemini API, short search words to Pixabay or Pexels (stock footage), and the narration text to Microsoft's text-to-speech service. Google account data is not sent to any of them.</p>
+
+<h2>YouTube API Services</h2>
+<p>ytauto uses YouTube API Services. By using it you agree to the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>. Google's handling of data is described in the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>
+<p>ytauto's use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+<h2>Removing access and data</h2>
+<p>The permission can be removed at any time on the Google account's security settings page: <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Deleting the GitHub secret or the repository removes the stored token and history.</p>
+
+<h2>Contact</h2>
+<p>Questions: open an issue at <a href="https://github.com/omerozmen5-hub/y/issues">github.com/omerozmen5-hub/y/issues</a>.</p>
+
+<hr>
+<h2 lang="tr">Türkçe özet</h2>
+<p lang="tr">ytauto yalnızca kanal sahibinin kendi YouTube kanalına video yüklemek için kullandığı kişisel bir araçtır. Google izni yalnızca video ve kapak resmi yüklemek ve kanalın kendi bilgilerini okumak için kullanılır. Giriş anahtarı (token) yalnızca GitHub deposunda şifreli bir secret olarak saklanır. Başka hiç kimsenin verisi toplanmaz, satılmaz veya paylaşılmaz; çerez veya izleme kullanılmaz. İzin istendiği zaman <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a> adresinden kaldırılabilir.</p>
+
+<footer>
+  <a href="index.html">ytauto</a> ·
+  <a href="https://github.com/omerozmen5-hub/y">Source code</a>
+</footer>
+</body>
+</html>

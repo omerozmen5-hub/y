@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ytauto – automated YouTube channel</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1f2328; }
+  h1 { font-size: 1.8em; margin-bottom: 0.2em; }
+  h2 { font-size: 1.2em; margin-top: 1.8em; }
+  a { color: #0969da; }
+  .muted { color: #59636e; }
+  footer { margin-top: 3em; font-size: 0.9em; color: #59636e; border-top: 1px solid #d1d9e0; padding-top: 1em; }
+</style>
+</head>
+<body>
+<h1>ytauto</h1>
+<p class="muted">A personal tool that runs one YouTube channel automatically.</p>
+
+<h2>What it does</h2>
+<p>ytauto is a small open-source program that makes short educational videos and uploads them to its owner's own YouTube channel. It runs on a schedule on GitHub Actions. For each video it:</p>
+<ul>
+  <li>writes a script with an AI model (Google Gemini API),</li>
+  <li>turns the script into speech,</li>
+  <li>adds free stock footage from Pixabay or Pexels, with credits,</li>
+  <li>renders the video with captions, and</li>
+  <li>uploads it to the owner's channel with the YouTube Data API.</li>
+</ul>
+
+<h2>Who uses it</h2>
+<p>Only the owner of the channel. ytauto is not a public service: nobody else signs in to it, and it does not access any other person's Google account or data.</p>
+
+<h2>Google sign-in</h2>
+<p>The channel owner signs in once with Google to allow uploads to their own channel. ytauto uses this permission only to upload videos and their thumbnails and to read the owner's own channel details. See the <a href="privacy.html">privacy policy</a>.</p>
+
+<h2>Source code</h2>
+<p><a href="https://github.com/omerozmen5-hub/y">github.com/omerozmen5-hub/y</a></p>
+
+<hr>
+<h2 lang="tr">Türkçe</h2>
+<p lang="tr">ytauto, sahibinin kendi YouTube kanalına otomatik olarak video hazırlayıp yükleyen kişisel bir araçtır. Yalnızca kanal sahibi kullanır; başka hiç kimsenin hesabına veya verisine erişmez. Ayrıntılar: <a href="privacy.html">Gizlilik politikası</a>.</p>
+
+<footer>
+  <a href="privacy.html">Privacy policy / Gizlilik politikası</a> ·
+  <a href="https://github.com/omerozmen5-hub/y">Source code</a>
+</footer>
+</body>
+</html>
