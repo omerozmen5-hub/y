@@ -1,0 +1,21 @@
+output/
+__pycache__/
+*.pyc
+.env
+client_secret*.json
+token*.json
+.pytest_cache/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+# Local files of the setup wizard (scripts/kurulum.py): its Python environment.
+# Test videos it downloads go to output/ (ignored above).
+.venv/
+# Stock footage search cache of local runs (config.yaml media.cache_dir).
+.cache/
+# Operating system clutter
+.DS_Store
+Thumbs.db
+desktop.ini

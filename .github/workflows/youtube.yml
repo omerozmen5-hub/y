@@ -1,0 +1,190 @@
+name: YouTube video
+
+on:
+  schedule:
+    # UTC. Keep these hours in sync with `schedule:` in config.yaml. GitHub often starts
+    # scheduled runs late; `--format auto` picks the schedule slot nearest to the actual
+    # start time, so a delayed run still makes the intended format.
+    - cron: '7 6 * * *'    # short
+    - cron: '7 11 * * *'   # long
+    - cron: '7 15 * * *'   # short
+    - cron: '7 19 * * *'   # long
+    # - cron: '7 22 * * *' # optional 3rd long video (also uncomment 22 in config.yaml)
+  workflow_dispatch:
+    inputs:
+      format:
+        description: 'Video format (auto = from the schedule in config.yaml)'
+        type: choice
+        options: [auto, long, short]
+        default: auto
+      dry_run:
+        description: 'Dry run: make the video but do not upload it'
+        type: boolean
+        default: false
+
+# One run at a time. A run that starts while another is in progress waits for it; the
+# running one is never cancelled. `queue: max` lets several runs wait (in order): with the
+# default `queue: single` only one run can wait and a newer queued run would cancel the
+# older one, silently skipping a scheduled video.
+concurrency:
+  group: ytauto
+  queue: max
+
+permissions:
+  contents: write  # commit data/history.json back to the repository
+
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: '1'
+      # Scheduled runs have no inputs: auto format, real upload.
+      YTAUTO_FORMAT: ${{ inputs.format || 'auto' }}
+      YTAUTO_DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+    steps:
+      # The branch as it is when this job starts, not the commit the run was created for:
+      # a run that waited in the concurrency queue (or a re-run) must see the history that
+      # earlier runs pushed in the meantime, or it could repeat their topics.
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      # Stock footage search results of earlier runs (Pixabay's API terms require caching
+      # them for 24 hours; ytauto ignores and deletes older entries). Each run saves a new
+      # cache entry; this restores the newest one. Keep the path in sync with
+      # media.cache_dir in config.yaml.
+      - name: Restore the stock footage search cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/stock
+          key: stock-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: stock-cache-
+
+      - name: Make and upload the video
+        id: run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          args=(run --format "$YTAUTO_FORMAT")
+          if [ "$YTAUTO_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python -m ytauto "${args[@]}"
+
+      # Saved even when the run failed: the searches it made are still valid. A missing
+      # folder (no stock footage key) or a full cache store only warns.
+      - name: Save the stock footage search cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/stock
+          key: stock-cache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Runs even if a later part of the run failed: the history is only written after a
+      # successful upload, and that upload must not be forgotten. Dry runs never write it.
+      # The run's entries are merged into the newest version of the file on the branch
+      # (fetched again before every attempt), so a push made by another run in the
+      # meantime can neither conflict with this one nor be lost.
+      - name: Commit the video history
+        if: always() && env.YTAUTO_DRY_RUN != 'true'
+        env:
+          HISTORY_FILE: data/history.json  # keep in sync with history_path in config.yaml
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- "$HISTORY_FILE")" ]; then
+            echo "$HISTORY_FILE unchanged; nothing to commit."
+            exit 0
+          fi
+          if [ "$GITHUB_REF_TYPE" != "branch" ]; then
+            echo "::error::The run started from $GITHUB_REF_TYPE '$GITHUB_REF_NAME', not a branch; $HISTORY_FILE was not committed."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # This run's file, and the version it started from: only the entries this run
+          # added are carried over to the newest version on the branch.
+          run_copy="$RUNNER_TEMP/ytauto-history-run.json"
+          base_copy="$RUNNER_TEMP/ytauto-history-base.json"
+          cp -- "$HISTORY_FILE" "$run_copy"
+          base_args=()
+          if git show "HEAD:$HISTORY_FILE" > "$base_copy" 2>/dev/null; then
+            base_args=(--base "$base_copy")
+          fi
+          for attempt in 1 2 3 4 5; do
+            if git fetch --quiet origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"; then
+              git reset --quiet --hard "refs/remotes/origin/$GITHUB_REF_NAME"
+              python -m ytauto merge-history "$HISTORY_FILE" "$run_copy" "${base_args[@]}"
+              git add -- "$HISTORY_FILE"
+              if git diff --cached --quiet -- "$HISTORY_FILE"; then
+                echo "$HISTORY_FILE on $GITHUB_REF_NAME already has this run's entries."
+                exit 0
+              fi
+              git commit --quiet -m "Update video history (run ${GITHUB_RUN_ID}) [skip ci]"
+              if git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+                echo "History pushed."
+                exit 0
+              fi
+            fi
+            echo "Push attempt $attempt failed; retrying in $((attempt * 10)) s."
+            sleep $((attempt * 10))
+          done
+          echo "::error::Could not push $HISTORY_FILE after 5 attempts."
+          exit 1
+
+      # Small files of every run, kept 7 days: run.log, script, captions, metadata and
+      # thumbnail. Downloaded footage, per-scene audio, render scratch files and the video
+      # are left out. Artifact storage is limited (GitHub Free, private repository: 500 MB,
+      # shared with Packages), so a full store only warns instead of failing the job.
+      - name: Upload the run files
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytauto-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            output/
+            !output/**/*.mp4
+            !output/**/media/**
+            !output/**/audio/**
+          include-hidden-files: false
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Dry runs and failed runs: the video itself too (a long video is roughly 250-400 MB),
+      # in its own artifact that is kept for only 1 day so it does not fill the storage.
+      - name: Upload the video
+        if: always() && (env.YTAUTO_DRY_RUN == 'true' || failure())
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytauto-${{ github.run_id }}-${{ github.run_attempt }}-video
+          path: |
+            output/**/*.mp4
+            !output/**/media/**
+          include-hidden-files: false
+          retention-days: 1
+          if-no-files-found: ignore

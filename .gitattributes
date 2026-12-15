@@ -1,0 +1,6 @@
+# Line endings of the setup launchers must not depend on the user's git settings.
+# cmd.exe mis-parses batch files with LF-only line endings (labels/goto break).
+*.bat     text eol=crlf
+# bash fails on CRLF ("$'\r': command not found"), also when the repo is cloned on Windows.
+*.sh      text eol=lf
+*.command text eol=lf

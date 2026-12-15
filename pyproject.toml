@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytauto"
+dynamic = ["version"]
+description = "Automated faceless YouTube channel: AI script, TTS voice, stock footage, captions, render and upload."
+readme = "README.md"
+requires-python = ">=3.11"
+# Keep in sync with requirements.txt (used by the GitHub workflows).
+dependencies = [
+    "anthropic>=2.20,<3",
+    "pydantic>=2.7,<3",
+    "PyYAML>=6.0",
+    "requests>=2.31",
+    "edge-tts>=7.2,<8",
+    "google-api-python-client>=2.130",
+    "google-auth>=2.29",
+    "google-auth-oauthlib>=1.2",
+    "Pillow>=10.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ytauto = "ytauto.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "ytauto.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ytauto*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
