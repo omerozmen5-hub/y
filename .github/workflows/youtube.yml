@@ -64,8 +64,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
 
+      # --upgrade: always the newest allowed edge-tts (requirements.txt asks for 7.4.2 or
+      # newer). Microsoft changes its text-to-speech service from time to time and only
+      # current edge-tts versions keep working; the version is printed in the log.
       - name: Install Python packages
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade -r requirements.txt
+          python -c "import importlib.metadata as m; print('edge-tts', m.version('edge-tts'))"
 
       # Stock footage search results of earlier runs (Pixabay's API terms require caching
       # them for 24 hours; ytauto ignores and deletes older entries). Each run saves a new
@@ -81,6 +86,11 @@ jobs:
       - name: Make and upload the video
         id: run
         env:
+          # Writes the scripts: Google Gemini, free tier (https://aistudio.google.com/apikey).
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Optional and paid: Claude is used only if config.yaml lists "anthropic" in
+          # llm.providers (the default is Gemini alone) and Gemini fails. Leave the secret
+          # unset to keep the channel free (an unset secret is an empty value here).
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}

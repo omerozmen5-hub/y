@@ -1,4 +1,7 @@
-"""Offline tests for ytauto.llm (Claude is always mocked)."""
+"""Offline tests for ytauto.llm with the Claude provider (Claude is always mocked).
+
+The Gemini provider has its own tests in test_gemini.py.
+"""
 from __future__ import annotations
 
 import inspect
@@ -30,9 +33,16 @@ API_URL = "https://api.anthropic.test/v1/messages"
 
 # --------------------------------------------------------------------------- helpers
 def make_cfg() -> Config:
-    cfg = Config()
+    # Claude is opt-in (paid): listed after Gemini. No GEMINI_API_KEY: Claude writes.
+    cfg = Config.model_validate({"llm": {"providers": ["gemini", "anthropic"]}})
     cfg.secrets = Secrets(anthropic_api_key="sk-test-key")
     return cfg
+
+
+def claude_client(writer: ScriptWriter) -> anthropic.Anthropic:
+    provider = writer.provider("anthropic")
+    assert isinstance(provider, llm.AnthropicProvider)
+    return provider.client
 
 
 def scene_dicts(n: int, words: int, terms: list[str] | None = None) -> list[dict[str, Any]]:
@@ -142,7 +152,7 @@ def make_writer(
     def factory(outcomes: list[BetaMessage | BaseException]) -> tuple[ScriptWriter, StreamRecorder]:
         writer = ScriptWriter(make_cfg(), sleep=sleeps.append)
         recorder = StreamRecorder(outcomes)
-        monkeypatch.setattr(writer._client.beta.messages, "stream", recorder)
+        monkeypatch.setattr(claude_client(writer).beta.messages, "stream", recorder)
         return writer, recorder
 
     return factory
@@ -173,22 +183,48 @@ def no_sdk_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
 def test_missing_api_key_raises_clear_error(no_sdk_credentials: None) -> None:
     cfg = Config()
     cfg.secrets = Secrets(anthropic_api_key=None)
-    with pytest.raises(MissingApiKeyError, match="ANTHROPIC_API_KEY") as info:
+    with pytest.raises(MissingApiKeyError, match="Set GEMINI_API_KEY: a free key") as info:
         ScriptWriter(cfg)
+    message = str(info.value)
+    assert "https://aistudio.google.com/apikey" in message
+    assert "KURULUM.bat, KURULUM.command or bash kurulum.sh" in message
+    assert "ANTHROPIC" not in message  # the default config does not use Claude
+    assert info.value.user_facing
+    with pytest.raises(MissingApiKeyError) as info:
+        ScriptWriter(make_cfg().model_copy(update={"secrets": Secrets()}))
+    assert "ANTHROPIC_API_KEY (Claude) is optional and paid" in str(info.value)
     assert "ant auth login" in str(info.value)
     assert llm.describe_credentials(cfg) is None
+
+
+def test_default_config_never_uses_claude_even_with_its_key(no_sdk_credentials: None) -> None:
+    # Installs from before Gemini still have the (paid) ANTHROPIC_API_KEY secret.
+    cfg = Config()
+    cfg.secrets = Secrets(anthropic_api_key="sk-old-key")
+    with pytest.raises(MissingApiKeyError):
+        ScriptWriter(cfg)
+    cfg.secrets = Secrets(gemini_api_key="AIza-free-key", anthropic_api_key="sk-old-key")
+    assert [p.name for p in ScriptWriter(cfg).providers] == ["gemini"]
+
+
+def test_missing_api_key_when_gemini_is_not_listed(no_sdk_credentials: None) -> None:
+    cfg = Config.model_validate({"llm": {"providers": ["anthropic"]}})
+    cfg.secrets = Secrets(gemini_api_key="AIza-unused-because-not-listed")
+    with pytest.raises(MissingApiKeyError, match="add 'gemini' to llm.providers"):
+        ScriptWriter(cfg)
 
 
 def test_without_key_sdk_resolved_credentials_are_used(
     no_sdk_credentials: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "local-oauth-token")
-    cfg = Config()
+    cfg = make_cfg()
     cfg.secrets = Secrets(anthropic_api_key=None)
     writer = ScriptWriter(cfg)
-    assert writer._client.api_key is None
-    assert writer._client.auth_token == "local-oauth-token"
-    assert writer._client.max_retries == llm.SDK_MAX_RETRIES
+    client = claude_client(writer)
+    assert client.api_key is None
+    assert client.auth_token == "local-oauth-token"
+    assert client.max_retries == llm.SDK_MAX_RETRIES
     assert llm.describe_credentials(cfg) == "ANTHROPIC_AUTH_TOKEN"
 
 
@@ -208,9 +244,11 @@ def test_notes_are_sent_from_the_first_request(make_writer: Any) -> None:
 
 def test_client_built_from_config_key() -> None:
     writer = ScriptWriter(make_cfg())
-    assert isinstance(writer._client, anthropic.Anthropic)
-    assert writer._client.api_key == "sk-test-key"
-    assert writer._client.max_retries == llm.SDK_MAX_RETRIES
+    assert [p.name for p in writer.providers] == ["anthropic"]  # no Gemini key: Claude only
+    client = claude_client(writer)
+    assert isinstance(client, anthropic.Anthropic)
+    assert client.api_key == "sk-test-key"
+    assert client.max_retries == llm.SDK_MAX_RETRIES
 
 
 def test_unknown_format_rejected(make_writer: Any) -> None:
@@ -262,13 +300,13 @@ def test_success_short_and_request_parameters(make_writer: Any) -> None:
 
     call = rec.calls[0]
     cfg = writer.cfg
-    assert call["model"] == cfg.llm.model == "claude-opus-5-5"
-    assert call["max_tokens"] == cfg.llm.max_tokens
+    assert call["model"] == cfg.llm.anthropic.model == "claude-opus-5-5"
+    assert call["max_tokens"] == cfg.llm.anthropic.max_tokens
     assert call["betas"] == ["server-side-fallback-2026-07-01"]
     assert call["fallbacks"] == "default"
     assert call["thinking"] == {"type": "adaptive"}
     assert call["output_config"] == {
-        "effort": cfg.llm.effort,
+        "effort": cfg.llm.anthropic.effort,
         "format": {"type": "json_schema", "schema": SCRIPT_SCHEMA},
     }
     for banned in ("temperature", "top_p", "top_k", "output_format", "tool_choice"):
@@ -564,7 +602,7 @@ def test_transient_errors_exhausted_raise_llm_request_error(make_writer: Any, sl
     ("cls", "status", "err_type", "pattern"),
     [
         (anthropic.AuthenticationError, 401, "authentication_error", "ANTHROPIC_API_KEY"),
-        (anthropic.NotFoundError, 404, "not_found_error", "llm.model"),
+        (anthropic.NotFoundError, 404, "not_found_error", "llm.anthropic.model"),
         (anthropic.BadRequestError, 400, "invalid_request_error", "invalid"),
     ],
 )
@@ -633,12 +671,12 @@ def test_end_to_end_through_real_sdk_stream() -> None:
     assert captured["beta"] == "server-side-fallback-2026-07-01"
     body = captured["body"]
     assert body["stream"] is True
-    assert body["model"] == cfg.llm.model
-    assert body["max_tokens"] == cfg.llm.max_tokens
+    assert body["model"] == cfg.llm.anthropic.model
+    assert body["max_tokens"] == cfg.llm.anthropic.max_tokens
     assert body["fallbacks"] == "default"
     assert body["thinking"] == {"type": "adaptive"}
     assert body["output_config"] == {
-        "effort": cfg.llm.effort,
+        "effort": cfg.llm.anthropic.effort,
         "format": {"type": "json_schema", "schema": SCRIPT_SCHEMA},
     }
     assert "betas" not in body  # sent as a header, not in the body

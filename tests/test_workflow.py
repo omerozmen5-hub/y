@@ -73,6 +73,37 @@ def test_history_path_matches_config() -> None:
     assert step("Commit the video history")["env"]["HISTORY_FILE"] == config["history_path"] == HISTORY
 
 
+def test_script_writer_keys_gemini_free_and_claude_optional() -> None:
+    run = step("Make and upload the video")
+    assert run["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    # Still passed (an unset secret is empty, which ytauto treats as "not set").
+    assert run["env"]["ANTHROPIC_API_KEY"] == "${{ secrets.ANTHROPIC_API_KEY }}"
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "Optional and paid" in text
+    assert "only if config.yaml lists \"anthropic\"" in " ".join(text.replace("#", " ").split())
+
+
+def test_permissions_stay_minimal() -> None:
+    # Only the history commit needs a write permission; GitHub Models (models: read) is retired.
+    assert load_workflow()["permissions"] == {"contents": "write"}
+    assert load_workflow(TESTS_WORKFLOW)["permissions"] == {"contents": "read"}
+    for path in (WORKFLOW, TESTS_WORKFLOW):
+        assert "models:" not in path.read_text(encoding="utf-8"), path
+        assert "jobs" in load_workflow(path) and all(
+            "permissions" not in job for job in load_workflow(path)["jobs"].values()
+        ), path
+
+
+def test_install_gets_the_newest_allowed_edge_tts() -> None:
+    install = step("Install Python packages")["run"]
+    assert "pip install --upgrade -r requirements.txt" in install
+    assert "m.version('edge-tts')" in install  # the version used is in the log
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert "edge-tts>=7.4.2,<8" in requirements
+    names = [item.get("name") for item in steps()]
+    assert names.index("Install Python packages") < names.index("Make and upload the video")
+
+
 def test_stock_footage_keys_and_search_cache() -> None:
     names = [item.get("name") for item in steps()]
     run = step("Make and upload the video")

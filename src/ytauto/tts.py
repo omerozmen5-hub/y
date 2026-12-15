@@ -20,14 +20,21 @@ because decoders do not trim AAC end padding.)
 
 Word timings come from edge-tts ``WordBoundary`` events (offsets in 100 ns ticks).
 They are mapped back onto the original narration text so caption words keep their
-punctuation ("world," rather than "world"). If the service returns no boundaries for a
-scene, timings are estimated from the measured speech duration, proportional to word
-length.
+punctuation ("world," rather than "world"). edge-tts (up to at least 7.4.2) can drop
+boundaries (only the first one of a batched metadata frame is passed on,
+rany2/edge-tts#548), so words without a boundary are interpolated between their timed
+neighbours; every narration word still gets a caption. If the service returns no usable
+boundaries for a scene, timings are estimated from the measured speech duration,
+proportional to word length.
+
+edge-tts must be 7.4.2 or newer (requirements.txt): Microsoft's service rejects older
+versions (Sec-MS-GEC v2 tokens, October 2026).
 """
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import inspect
 import logging
 import math
 import random
@@ -51,6 +58,9 @@ TICKS_PER_SECOND = 10_000_000  # edge-tts offsets/durations are in 100 ns ticks
 RATE_PATTERN = re.compile(r"^[+-]\d+%$")  # same pattern edge-tts validates against
 
 TTS_ATTEMPTS = 3  # attempts per scene (edge-tts also retries dropped connections itself)
+# edge-tts >= 7.4 retries a connection the service closed before sending audio by itself;
+# passed only if the installed Communicate accepts these keywords.
+EDGE_RETRY_OPTIONS: dict[str, Any] = {"max_retries": 4, "retry_delay": 1.0}
 BACKOFF_BASE_SECONDS = 2.0  # delay before retry n is BACKOFF_BASE_SECONDS * 2**(n-1) (+ jitter)
 ATTEMPT_TIMEOUT_SECONDS = 300.0  # hard limit for one synthesis attempt of one scene
 
@@ -61,6 +71,9 @@ EMPTY_SCENE_SECONDS = 1.0  # silence used for a scene whose narration is blank
 MAX_RATE_PERCENT = 100  # fastest speaking rate NarrationTooLong will suggest
 _RATE_SAFETY = 0.97  # aim slightly below the limit when suggesting a faster rate
 _DURATION_MISMATCH_WARN = 0.05  # seconds
+# A word boundary may skip narration words (edge-tts drops some boundaries) only if there was
+# at least this much time per skipped word since the previous boundary.
+_MIN_SKIPPED_WORD_SECONDS = 0.05
 
 _T = TypeVar("_T")
 
@@ -251,7 +264,9 @@ async def _synthesize_scene(index: int, text: str, voice: str, rate: str) -> _Sc
     last_error: BaseException | None = None
     for attempt in range(1, TTS_ATTEMPTS + 1):
         try:
-            communicate = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+            communicate = edge_tts.Communicate(
+                text, voice, rate=rate, boundary="WordBoundary", **_communicate_options()
+            )
         except (TypeError, ValueError) as exc:  # invalid voice/rate: retrying cannot help
             raise TTSError(f"invalid edge-tts settings (voice={voice!r}, rate={rate!r}): {exc}") from exc
         try:
@@ -274,6 +289,17 @@ async def _synthesize_scene(index: int, text: str, voice: str, rate: str) -> _Sc
         f"edge-tts failed for scene {index} after {TTS_ATTEMPTS} attempts: "
         f"{type(last_error).__name__}: {last_error}"
     ) from last_error
+
+
+def _communicate_options() -> dict[str, Any]:
+    """The :data:`EDGE_RETRY_OPTIONS` that the installed ``edge_tts.Communicate`` accepts."""
+    try:
+        params = inspect.signature(edge_tts.Communicate).parameters
+    except (TypeError, ValueError):  # no introspectable signature: send nothing extra
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(EDGE_RETRY_OPTIONS)
+    return {name: value for name, value in EDGE_RETRY_OPTIONS.items() if name in params}
 
 
 async def _stream(communicate: edge_tts.Communicate) -> _SceneTTS:
@@ -337,7 +363,17 @@ def _prepare_scene(
 
     speech = max(0.0, duration - pause)
     if raw.boundaries:
-        words = _align_boundaries(text, raw.boundaries)
+        timings = _word_timings(text, raw.boundaries, speech)
+        if timings.estimated:
+            logger.warning(
+                "edge-tts word boundaries for scene %d do not match the narration; estimating word timings", index
+            )
+        elif timings.interpolated:
+            logger.info(
+                "edge-tts sent no word boundary for %d of %d caption word(s) in scene %d; "
+                "their timings were interpolated", timings.interpolated, len(timings.words), index,
+            )
+        words = timings.words
     else:
         logger.warning("edge-tts sent no word boundaries for scene %d; estimating word timings", index)
         words = _estimate_word_timings(text, speech)
@@ -414,74 +450,186 @@ def _has_alnum(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
-def _align_boundaries(text: str, boundaries: Sequence[_Timed]) -> list[_Timed]:
-    """Map TTS word boundaries onto the whitespace-separated words of ``text``.
+@dataclass
+class _Token:
+    """A caption word: a whitespace-separated piece of the narration that has letters or digits."""
 
-    Restores punctuation and joins pieces the service reports separately
-    (``"state-of-the-art"``, ``"1,000"``) into one caption word. Boundaries that are
-    pure punctuation are dropped. If the boundaries cannot be matched to the text
-    in order, the boundary texts are used as they are.
+    text: str  # exactly as in the script, with its punctuation
+    norm: str  # its letters and digits, case-folded (what boundaries are matched against)
+    start: float | None = None  # seconds, from the boundaries matched to it
+    end: float | None = None
+    first: int | None = None  # first and last matched character of `norm`
+    last: int | None = None
+
+
+@dataclass(frozen=True)
+class _Timings:
+    """Word timings of one scene and how they were obtained."""
+
+    words: list[_Timed]
+    interpolated: int  # caption words without a boundary of their own (timed from their neighbours)
+    estimated: bool  # no boundary matched at all: every word was estimated
+
+
+def _normalize(text: str) -> str:
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _word_timings(text: str, boundaries: Sequence[_Timed], speech_seconds: float) -> _Timings:
+    """Caption words of ``text`` with times, from edge-tts word boundaries.
+
+    The boundaries are matched to the narration in order; words without a boundary
+    (edge-tts can drop some, rany2/edge-tts#548) are interpolated between their timed
+    neighbours, proportional to their length. Words before the first or after the last
+    timed word share the rest of the scene's speech span (``0 .. speech_seconds``). Only
+    when no boundary matches at all is every word estimated.
     """
-    aligned = _align(text, boundaries)
-    if aligned is not None:
-        return aligned
-    logger.debug("Could not align word boundaries to the narration text; using them verbatim")
-    return [b for b in boundaries if _has_alnum(b.text)]
+    tokens = [
+        _Token(match.group(0), _normalize(match.group(0)))
+        for match in re.finditer(r"\S+", text)
+        if _has_alnum(match.group(0))
+    ]
+    tokens = [t for t in tokens if t.norm] or tokens
+    groups = _match_boundaries(tokens, boundaries)
+    if groups is None:
+        return _Timings(_estimate_word_timings(text, speech_seconds), len(tokens), estimated=True)
+    units = _merge_groups(tokens, groups)
+    missing = sum(1 for unit in units if unit.start is None)
+    return _Timings(_fill_gaps(units, speech_seconds), missing, estimated=False)
 
 
-def _align(text: str, boundaries: Sequence[_Timed]) -> list[_Timed] | None:
-    tokens: list[_Timed] = []
+def _match_boundaries(tokens: list[_Token], boundaries: Sequence[_Timed]) -> list[int] | None:
+    """Assign boundaries to tokens in order; returns each token's group id (or ``None``).
+
+    A boundary may continue the token the previous one ended in, start a later token
+    (skipping words that have no boundary) or span several tokens ("New York"), which
+    then share a group and become one caption word. Skipping words needs time: a match
+    that would skip more words than fit between the previous boundary and this one is
+    ignored. Boundaries that match nothing are ignored too.
+    """
+    stream = "".join(t.norm for t in tokens)
+    owner: list[int] = [i for i, t in enumerate(tokens) for _ in t.norm]
+    offsets: list[int] = []
+    position = 0
+    for token in tokens:
+        offsets.append(position)
+        position += len(token.norm)
+    starts = set(offsets)
+    groups = list(range(len(tokens)))
     cursor = 0
+    last_end = 0.0
+    matched = False
     for boundary in boundaries:
-        word = boundary.text
-        if not _has_alnum(word):
+        key = _normalize(boundary.text)
+        if not key:
             continue  # stand-alone punctuation: not a caption word
-        span = _find_word(text, word, cursor)
-        if span is None:
-            return None
-        pos, end = span
-        word = text[pos:end]  # spelling exactly as in the script
-        gap = text[cursor:pos]
-        cursor = end
-        if tokens and not any(ch.isspace() for ch in gap):
-            # Same whitespace-separated token as the previous boundary: merge.
-            last = tokens[-1]
-            tokens[-1] = _Timed(last.text + gap + word, last.start, max(last.end, boundary.end))
+        found = _find_key(stream, key, cursor, starts, owner)
+        if found is None:
             continue
-        head = re.match(r"\S*", gap)
-        tail = re.search(r"\S*\Z", gap)
-        trail = head.group(0) if head and tokens else ""
-        lead = tail.group(0) if tail else ""
-        middle = gap[len(trail): len(gap) - len(lead)]
-        if _has_alnum(middle):
-            return None  # a whole word was skipped: boundaries do not follow the text
-        if trail:
-            last = tokens[-1]
-            tokens[-1] = _Timed(last.text + trail, last.start, last.end)
-        tokens.append(_Timed(lead + word, boundary.start, boundary.end))
-    if not tokens:
-        return None
-    rest = re.match(r"\S*", text[cursor:])
-    if rest and rest.group(0):
-        last = tokens[-1]
-        tokens[-1] = _Timed(last.text + rest.group(0), last.start, last.end)
-    return tokens
+        skipped = sum(1 for offset in offsets if cursor <= offset < found)
+        if skipped and boundary.start - last_end < skipped * _MIN_SKIPPED_WORD_SECONDS:
+            continue  # cannot be right: no time for the skipped words
+        end = found + len(key)
+        first_token, last_token = owner[found], owner[end - 1]
+        for index in range(first_token, last_token + 1):
+            token = tokens[index]
+            token.start = boundary.start if token.start is None else min(token.start, boundary.start)
+            token.end = boundary.end if token.end is None else max(token.end, boundary.end)
+            lo = max(found, offsets[index]) - offsets[index]
+            hi = min(end, offsets[index] + len(token.norm)) - 1 - offsets[index]
+            token.first = lo if token.first is None else min(token.first, lo)
+            token.last = hi if token.last is None else max(token.last, hi)
+            groups[index] = groups[first_token]
+        cursor = end
+        last_end = max(last_end, boundary.end)
+        matched = True
+    return groups if matched else None
 
 
-def _find_word(text: str, word: str, start: int) -> tuple[int, int] | None:
-    """Locate ``word`` in ``text`` at or after ``start``.
+def _find_key(stream: str, key: str, cursor: int, starts: set[int], owner: list[int]) -> int | None:
+    """First place at or after ``cursor`` where ``key`` can start.
 
-    Exact match first; then ignoring case and treating any whitespace run in ``word``
-    as matching any whitespace run in ``text``.
+    Allowed: right at the cursor, at the start of a later token, or later inside the
+    token the cursor is in (a hyphenated word whose middle piece had no boundary).
     """
-    pos = text.find(word, start)
-    if pos >= 0:
-        return pos, pos + len(word)
-    pattern = r"\s+".join(re.escape(part) for part in word.split())
-    if not pattern:
-        return None
-    match = re.compile(pattern, re.IGNORECASE).search(text, start)
-    return (match.start(), match.end()) if match else None
+    current = owner[cursor] if cursor < len(owner) and cursor not in starts else None
+    position = stream.find(key, cursor)
+    while position >= 0:
+        if position == cursor or position in starts or owner[position] == current:
+            return position
+        position = stream.find(key, position + 1)
+    return None
+
+
+def _merge_groups(tokens: list[_Token], groups: list[int]) -> list[_Token]:
+    """Join tokens that one boundary spans into a single caption word."""
+    units: list[_Token] = []
+    previous = -1
+    for token, group in zip(tokens, groups):
+        if units and group == previous:
+            unit = units[-1]
+            unit.text = f"{unit.text} {token.text}"
+            unit.end = token.end if unit.end is None else max(unit.end, token.end or unit.end)
+            # Characters of the merged word: the earlier part counts as fully matched.
+            unit.last = len(unit.norm) + (token.last if token.last is not None else -1)
+            unit.norm += token.norm
+        else:
+            units.append(_Token(token.text, token.norm, token.start, token.end, token.first, token.last))
+        previous = group
+    return units
+
+
+def _fill_gaps(units: list[_Token], speech_seconds: float) -> list[_Timed]:
+    """Times for every unit: interpolate the untimed ones between their timed neighbours.
+
+    A gap's time is shared, proportional to length, by the untimed words in it and by
+    the unmatched rest of a partly timed neighbour (whose start or end moves into the
+    gap). Leading and trailing gaps run from 0 and to ``speech_seconds``.
+    """
+    timed = [i for i, unit in enumerate(units) if unit.start is not None]
+    starts = [unit.start if unit.start is not None else 0.0 for unit in units]
+    ends = [unit.end if unit.end is not None else 0.0 for unit in units]
+    speech_end = max([speech_seconds, *(ends[i] for i in timed)])
+    edges = [-1, *timed, len(units)]
+    for left, right in zip(edges, edges[1:]):
+        slots: list[tuple[str, int, float]] = []  # (kind, unit index, weight)
+        if left >= 0:
+            matched_last = units[left].last
+            tail = len(units[left].norm) - 1 - (matched_last if matched_last is not None else -1)
+            if tail > 0:
+                slots.append(("tail", left, float(tail)))
+        slots += [("word", i, len(units[i].text) + 1.0) for i in range(left + 1, right)]
+        if right < len(units):
+            head = units[right].first or 0
+            if head > 0:
+                slots.append(("head", right, float(head)))
+        if not slots:
+            continue
+        begin = ends[left] if left >= 0 else 0.0
+        finish = starts[right] if right < len(units) else speech_end
+        span = max(0.0, finish - begin)
+        total = sum(weight for _, _, weight in slots)
+        clock = begin
+        for kind, index, weight in slots:
+            step = span * weight / total
+            if kind == "tail":
+                ends[index] = clock + step
+            elif kind == "head":
+                starts[index] = clock
+            else:
+                starts[index], ends[index] = clock, clock + step
+            clock += step
+    return [_Timed(unit.text, starts[i], max(starts[i], ends[i])) for i, unit in enumerate(units)]
+
+
+def _align_boundaries(text: str, boundaries: Sequence[_Timed], speech_seconds: float | None = None) -> list[_Timed]:
+    """Caption words of ``text`` timed by ``boundaries`` (see :func:`_word_timings`).
+
+    ``speech_seconds`` defaults to the end of the last boundary.
+    """
+    if speech_seconds is None:
+        speech_seconds = max((b.end for b in boundaries), default=0.0)
+    return _word_timings(text, boundaries, speech_seconds).words
 
 
 def _estimate_word_timings(text: str, speech_seconds: float) -> list[_Timed]:

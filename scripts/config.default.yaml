@@ -1,0 +1,179 @@
+# =============================================================================
+# ytauto configuration / ytauto yapılandırması
+#
+# EN: Secrets are NEVER read from this file. They come from environment variables
+#     (GitHub: Settings > Secrets and variables > Actions): GEMINI_API_KEY,
+#     ANTHROPIC_API_KEY (optional), PIXABAY_API_KEY, PEXELS_API_KEY, YT_CLIENT_ID,
+#     YT_CLIENT_SECRET, YT_REFRESH_TOKEN.
+# TR: Gizli anahtarlar bu dosyadan ASLA okunmaz; ortam değişkenlerinden gelir
+#     (GitHub: Settings > Secrets and variables > Actions).
+#
+# EN: Relative paths are relative to the folder of this file.
+# TR: Göreli yollar bu dosyanın bulunduğu klasöre göredir.
+# EN: Every value below is the built-in default, except channel.niche (example).
+# TR: Aşağıdaki değerler varsayılanlardır; yalnızca channel.niche örnek olarak değiştirildi.
+# =============================================================================
+
+channel:
+  # EN: What the channel is about; the AI picks every topic inside this niche.
+  # TR: Kanalın konusu; yapay zekâ tüm konuları bu alan içinden seçer.
+  niche: "mind-blowing science, space and history facts"
+  # EN: Who the videos are for. / TR: Hedef izleyici kitlesi.
+  audience: "curious adults"
+  # EN: Narration style. / TR: Anlatım tarzı.
+  style: "engaging documentary narrator, clear and conversational"
+  # EN: Language code of title, description and narration (the voice must match).
+  # TR: Başlık, açıklama ve anlatım dili (tts.voice bu dile uygun olmalı).
+  language: "en"
+  # EN: YouTube category id: 27 = Education, 28 = Science & Technology, 22 = People & Blogs.
+  # TR: YouTube kategori kimliği: 27 = Eğitim, 28 = Bilim ve Teknoloji.
+  category_id: "27"
+  # EN: public | private | unlisted. Videos from an API project that has not passed
+  #     YouTube's audit are forced to private anyway (see README).
+  # TR: public | private | unlisted. Denetimden geçmemiş API projelerinin videoları
+  #     her durumda gizli (private) kalır (README'ye bakın).
+  privacy_status: "public"
+  # EN: Added to every description (Shorts also get #Shorts automatically).
+  # TR: Her açıklamaya eklenir (Shorts'a #Shorts otomatik eklenir).
+  default_hashtags: ["#facts", "#education"]
+
+llm:
+  # EN: Who writes the scripts, tried in this order. "gemini" = Google Gemini: FREE (secret
+  #     GEMINI_API_KEY, key at https://aistudio.google.com/apikey). The channel costs nothing
+  #     this way. "anthropic" = Claude: PAID, used only if you add it here AND set the
+  #     ANTHROPIC_API_KEY secret; ["gemini", "anthropic"] makes Claude a paid fallback when
+  #     Gemini cannot write a script (never for a rejected Gemini key or a key without free
+  #     quota: those must be fixed). Never enable billing in the Google project of the Gemini
+  #     key: the free tier is enough.
+  # TR: Senaryoyu kimin yazacağı; bu sırayla denenir. "gemini" = Google Gemini: ÜCRETSİZ
+  #     (GEMINI_API_KEY secret'ı, anahtar: https://aistudio.google.com/apikey). Böylece kanal
+  #     hiçbir ücret ödemez. "anthropic" = Claude: ÜCRETLİ; yalnızca buraya eklerseniz VE
+  #     ANTHROPIC_API_KEY secret'ı tanımlıysa kullanılır. Gemini anahtarının Google projesinde
+  #     faturalandırmayı (billing) asla açmayın; ücretsiz kullanım yeterli.
+  providers: ["gemini"]
+  gemini:
+    # EN: Gemini models, tried in order. Each has its own free daily quota: when one has
+    #     used up today's quota, the next one writes the script (quotas reset at midnight
+    #     Pacific time: 10:00 or 11:00 in Turkey).
+    # TR: Gemini modelleri, sırayla denenir. Her birinin kendi ücretsiz günlük kotası var:
+    #     biri bugünkü kotasını bitirirse sıradaki model yazar (kotalar Pasifik saatiyle gece
+    #     yarısı, Türkiye saatiyle 10:00 veya 11:00'de yenilenir).
+    models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    # EN: Upper bound for one response (thinking + script), 1024..32768. 32768 is also the most
+    #     Gemini returns to the kind of request ytauto makes, so a higher value would not help.
+    # TR: Tek yanıt için üst sınır (düşünme + metin), 1024..32768; daha yükseği işe yaramaz.
+    max_output_tokens: 32768
+  anthropic:
+    # EN: Claude: OPTIONAL and PAID. Used only if "anthropic" is in providers above and the
+    #     ANTHROPIC_API_KEY secret is set.
+    # TR: Claude: İSTEĞE BAĞLI ve ÜCRETLİ. Yalnızca yukarıdaki providers listesinde "anthropic"
+    #     varsa ve ANTHROPIC_API_KEY secret'ı tanımlıysa kullanılır.
+    model: "claude-opus-5-5"
+    # EN: low | medium | high | xhigh | max - higher = more careful scripts, more tokens.
+    # TR: low | medium | high | xhigh | max - yükseldikçe daha özenli metin, daha fazla maliyet.
+    effort: "high"
+    # EN: Upper bound for one response (thinking + script). / TR: Tek yanıt için üst sınır.
+    max_tokens: 32000
+
+tts:
+  # EN: Edge neural voice. List all voices with: edge-tts --list-voices
+  # TR: Edge sinir ağı sesi. Tüm sesleri listelemek için: edge-tts --list-voices
+  voice: "en-US-AndrewMultilingualNeural"
+  # EN: Speaking rate, e.g. "-10%", "+0%", "+10%". / TR: Konuşma hızı.
+  rate: "+0%"
+  # EN: Seconds of silence after each scene. / TR: Her sahneden sonraki sessizlik (saniye).
+  scene_pause: 0.35
+
+long:
+  # EN: Long (16:9) video. ~150 spoken words = 1 minute.
+  # TR: Uzun (16:9) video. Yaklaşık 150 kelime = 1 dakika.
+  width: 1920
+  height: 1080
+  fps: 30
+  target_words: 1100   # EN: ~7 minutes / TR: ~7 dakika
+  min_scenes: 14
+  max_scenes: 30
+  max_seconds: null    # EN: no limit / TR: sınır yok
+
+short:
+  # EN: YouTube Short (9:16), must stay under 60 s.
+  # TR: YouTube Shorts (9:16), 60 saniyenin altında kalmalı.
+  width: 1080
+  height: 1920
+  fps: 30
+  target_words: 120
+  min_scenes: 4
+  max_scenes: 8
+  # EN: Hard limit; longer narration is re-voiced faster, then rewritten shorter.
+  # TR: Kesin sınır; aşılırsa önce daha hızlı seslendirilir, olmazsa metin kısaltılır.
+  max_seconds: 58.0
+
+render:
+  # EN: x264 quality: lower = better and bigger (18-23 is sensible).
+  # TR: x264 kalitesi: düşük değer = daha iyi kalite, daha büyük dosya (18-23 uygun).
+  crf: 21
+  # EN: x264 speed: ultrafast ... veryslow. "veryfast" suits the 2-core GitHub runner.
+  # TR: x264 hızı. GitHub'ın 2 çekirdekli makinesi için "veryfast" uygundur.
+  preset: "veryfast"
+  # EN: Background music volume (0 disables music). / TR: Fon müziği seviyesi (0 = kapalı).
+  music_volume: 0.08
+  # EN: Folder with ROYALTY-FREE tracks (mp3/m4a/wav/ogg/opus/flac); one is picked at random.
+  # TR: TELİFSİZ müzik klasörü; her videoda rastgele bir parça seçilir.
+  music_dir: "assets/music"
+  # EN: Optional .ttf/.otf for captions and thumbnails (e.g. assets/fonts/MyFont-Bold.ttf).
+  #     Set font_name to that font's family name too. null = system DejaVu Sans.
+  # TR: İsteğe bağlı yazı tipi dosyası; font_name'i de o fontun aile adı yapın. null = sistem fontu.
+  font_file: null
+  font_name: "DejaVu Sans"
+  # EN: Caption words per line in long videos (Shorts use at most 3).
+  # TR: Uzun videolarda altyazı satırı başına kelime (Shorts en fazla 3).
+  caption_words_per_line: 4
+
+media:
+  # EN: Stock footage sites, in order of preference. A site is used only if its API key
+  #     secret is set: PIXABAY_API_KEY (free: https://pixabay.com/api/docs/) or
+  #     PEXELS_API_KEY. Pexels has paused new API keys, so new users need Pixabay; an
+  #     existing Pexels key still works. Without any key, videos get animated gradient
+  #     backgrounds.
+  # TR: Stok video siteleri, tercih sırasıyla. Bir site yalnızca API anahtarı secret'ı
+  #     tanımlıysa kullanılır: PIXABAY_API_KEY (ücretsiz: https://pixabay.com/api/docs/) veya
+  #     PEXELS_API_KEY. Pexels yeni API anahtarı vermeyi durdurdu; yeni kullanıcılar Pixabay
+  #     kullanmalı, mevcut bir Pexels anahtarı çalışmaya devam eder. Hiç anahtar yoksa
+  #     videolarda animasyonlu gradyan arka plan kullanılır.
+  providers: ["pixabay", "pexels"]
+  # EN: Folder for saved search results. The workflow keeps it between runs; if you change
+  #     it, change the cache path in .github/workflows/youtube.yml too.
+  # TR: Kaydedilen arama sonuçlarının klasörü. Workflow bu klasörü çalıştırmalar arasında
+  #     saklar; değiştirirseniz .github/workflows/youtube.yml içindeki yolu da değiştirin.
+  cache_dir: ".cache/stock"
+  # EN: Hours a saved search result is reused. Pixabay's API terms require caching results
+  #     for 24 hours, so keep 24. 0 turns the cache off.
+  # TR: Kaydedilen bir arama sonucunun kaç saat yeniden kullanılacağı. Pixabay API kuralları
+  #     sonuçların 24 saat saklanmasını ister; 24 olarak bırakın. 0 = önbellek kapalı.
+  cache_ttl_hours: 24
+
+# EN: Published videos (committed back to the repo by the workflow; used to avoid repeats).
+# TR: Yayınlanan videoların kaydı (workflow depoya geri yazar; tekrarları önler).
+history_path: "data/history.json"
+# EN: Where each run's files go (output/<run_id>/). / TR: Her çalıştırmanın dosyaları.
+output_dir: "output"
+
+# EN: Which format "--format auto" makes: UTC hour -> long | short. The run picks the
+#     slot nearest to the current time, so GitHub's late cron starts are fine.
+#     Keep the cron entries in .github/workflows/youtube.yml in sync with these hours.
+#     YouTube quota: 10,000 units/day, one upload ~1,600 units -> at most 6 uploads/day.
+#     To add a 3rd long video, uncomment "22: long" below AND add the cron line
+#     '7 22 * * *' to the workflow (5 uploads/day = ~8,000 units).
+# TR: "--format auto" hangi formatı üretir: UTC saat -> long | short. Şu anki saate en
+#     yakın dilim seçilir; GitHub'ın gecikmeli cron başlatmaları sorun olmaz.
+#     .github/workflows/youtube.yml içindeki cron satırlarını bu saatlerle uyumlu tutun.
+#     YouTube kotası: günde 10.000 birim, bir yükleme ~1.600 birim -> günde en fazla 6 yükleme.
+#     3. uzun videoyu eklemek için aşağıdaki "22: long" satırını açın VE workflow'a
+#     '7 22 * * *' cron satırını ekleyin (günde 5 yükleme = ~8.000 birim).
+#     Türkiye saati = UTC + 3.
+schedule:
+  6: short    # 09:00 TR
+  11: long    # 14:00 TR
+  15: short   # 18:00 TR
+  19: long    # 22:00 TR
+  # 22: long  # 01:00 TR - optional 3rd long video / isteğe bağlı 3. uzun video

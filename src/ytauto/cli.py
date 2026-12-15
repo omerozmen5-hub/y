@@ -5,10 +5,11 @@
     from the ``schedule`` in the config file: the slot whose UTC hour is nearest to the
     current time. The :class:`RunResult` is printed to stdout as JSON; logs go to stderr.
 
-``check [--config config.yaml] [--skip-youtube]``
-    Verify the setup: config file, secrets (including which stock footage providers have
-    a key), ffmpeg (with libass), fonts, music and, with one cheap API call (1 quota
-    unit), the YouTube credentials.
+``check [--config config.yaml] [--skip-gemini] [--skip-youtube]``
+    Verify the setup: config file, secrets (which script writer - Gemini, free; Claude,
+    optional and paid - and which stock footage providers have a key), ffmpeg (with
+    libass), fonts, music and, with two cheap API calls, the Gemini key and models (the
+    model list; no generation quota is used) and the YouTube credentials (1 quota unit).
 
 ``merge-history TARGET RUN_FILE [--base BASE]``
     Copy the history entries a run added to ``RUN_FILE`` (those not in ``BASE``) into
@@ -17,7 +18,8 @@
 
 Exit codes: 0 success, 1 failure, 2 invalid configuration or usage, 130 interrupted.
 On GitHub Actions, ``run`` also writes step outputs (``GITHUB_OUTPUT``) and a job
-summary (``GITHUB_STEP_SUMMARY``).
+summary (``GITHUB_STEP_SUMMARY``). A script written by a paid provider (Claude) is
+reported there and as a ``::warning::`` annotation on the run.
 
 Relative paths in the config file (``history_path``, ``output_dir``,
 ``render.music_dir``, ``render.font_file``, ``media.cache_dir``) are resolved against
@@ -37,8 +39,8 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from . import __version__, ffmpeg_utils, history, llm, pipeline, thumbnail, uploader
-from .config import STOCK_KEY_ENV, Config, StockProvider
+from . import __version__, ffmpeg_utils, gemini, history, llm, pipeline, thumbnail, uploader
+from .config import LLM_KEY_ENV, STOCK_KEY_ENV, Config, StockProvider
 from .media import PROVIDER_NAMES
 from .models import Format, RunResult
 
@@ -223,10 +225,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "title": result.title,
             "url": result.url or "",
             "video_id": result.video_id or "",
+            "script_writer": result.script_writer or "",
+            "script_paid": str(result.script_paid).lower(),
         }
     )
     _write_step_summary(_success_summary(result))
+    if result.script_paid:
+        _warn(PAID_SCRIPT_WARNING.format(writer=result.script_writer or "a paid provider"), title="Paid script")
     return EXIT_OK
+
+
+PAID_SCRIPT_WARNING = (
+    "The script was written by {writer}, which costs money. To keep the channel free (Gemini "
+    "alone), remove 'anthropic' from llm.providers in config.yaml and delete the ANTHROPIC_API_KEY "
+    "secret."
+)
+
+
+def _warn(message: str, *, title: str) -> None:
+    """A warning on stderr; on GitHub Actions also an annotation shown on the run's page."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title={title}::{' '.join(message.split())}", file=sys.stderr)
+    else:
+        print(f"WARNING: {message}", file=sys.stderr)
 
 
 def _success_summary(result: RunResult) -> str:
@@ -240,9 +261,15 @@ def _success_summary(result: RunResult) -> str:
         ("Duration", duration),
         ("URL", url),
     ]
+    if result.script_writer:
+        rows.append(("Script written by", result.script_writer))
     heading = "Dry run finished" if result.dry_run else "Video uploaded"
     table = "\n".join(f"| {name} | {_md_cell(value)} |" for name, value in rows)
-    return f"### ytauto: {heading}\n\n| | |\n|---|---|\n{table}\n"
+    text = f"### ytauto: {heading}\n\n| | |\n|---|---|\n{table}\n"
+    if result.script_paid:
+        warning = PAID_SCRIPT_WARNING.format(writer=result.script_writer or "a paid provider")
+        text += f"\n> [!WARNING]\n> {warning}\n"
+    return text
 
 
 def _failure_summary(fmt: str | None, dry_run: bool, exc: BaseException) -> str:
@@ -316,12 +343,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         report.line("FAIL", "schedule", str(exc))
 
-    source = llm.describe_credentials(cfg)
-    if source:
-        report.line("OK", "Claude", f"credentials from {source}")
-    else:
-        report.line("FAIL", "Claude", "ANTHROPIC_API_KEY is not set (locally you can also use `ant auth login`)")
-
+    _check_llm(report, cfg, live=not args.skip_gemini)
     _check_stock_providers(report, cfg)
 
     secrets = cfg.secrets
@@ -353,6 +375,76 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return EXIT_FAILURE
     print("\nAll checks passed.")
     return EXIT_OK
+
+
+WIZARD_HINT = "the setup wizard (KURULUM.bat, KURULUM.command or bash kurulum.sh) stores it for you"
+
+
+def _check_llm(report: _Report, cfg: Config, *, live: bool) -> None:
+    """The script writers: Gemini (free; key and, with ``live``, its models) and Claude (optional, paid)."""
+    configured = list(cfg.llm.providers)
+    gemini_key = (cfg.secrets.gemini_api_key or "").strip()
+    claude_source = llm.describe_credentials(cfg) if "anthropic" in configured else None
+    usable = [p for p in configured if (p == "gemini" and gemini_key) or (p == "anthropic" and claude_source)]
+    env = LLM_KEY_ENV["gemini"]
+
+    if "gemini" not in configured:
+        report.line(
+            "SKIP", "Gemini",
+            f"not used: not listed in llm.providers ({env} is {'set' if gemini_key else 'not set'})",
+        )
+    elif gemini_key:
+        report.line("OK", "Gemini", f"{env} is set (free; models: {', '.join(cfg.llm.gemini.models)})")
+    elif usable:
+        report.line(
+            "WARN", "Gemini",
+            f"{env} is not set, so scripts are written by Claude, which is paid (free key: "
+            f"{gemini.KEY_PAGE_URL}; {WIZARD_HINT})",
+        )
+    else:
+        report.line("FAIL", "Gemini", f"{env} is not set (free key: {gemini.KEY_PAGE_URL}; {WIZARD_HINT})")
+
+    claude_env = LLM_KEY_ENV["anthropic"]
+    if "anthropic" not in configured:
+        state = "set" if (cfg.secrets.anthropic_api_key or "").strip() else "not set"
+        report.line("SKIP", "Claude", f"not used: not listed in llm.providers (optional, paid; {claude_env} is {state})")
+    elif claude_source:
+        role = "used only when Gemini fails" if usable and usable[0] != "anthropic" else "writes the scripts"
+        report.line("OK", "Claude", f"credentials from {claude_source} (optional, paid; {role})")
+    else:
+        report.line("SKIP", "Claude", f"{claude_env} is not set (optional and paid; not needed)")
+
+    if usable:
+        names = {"gemini": "Gemini (free)", "anthropic": "Claude (paid)"}
+        report.line("OK", "script writer", f"uses {' first, then '.join(names[p] for p in usable)}")
+
+    if "gemini" not in configured or not gemini_key:
+        return
+    if not live:
+        report.line("SKIP", "Gemini API", "live check skipped (--skip-gemini)")
+        return
+    try:
+        found = gemini.check_models(gemini_key, cfg.llm.gemini.models)
+    except (gemini.GeminiAuthError, gemini.GeminiLocationError) as exc:
+        report.line("FAIL", "Gemini API", str(exc))
+        return
+    except gemini.GeminiError as exc:
+        report.line("WARN", "Gemini API", f"could not check the key and models now: {exc}")
+        return
+    if found.missing:
+        report.line(
+            "WARN" if found.available else "FAIL", "Gemini models",
+            f"not offered to this key (retired or misspelt): {', '.join(found.missing)}; "
+            "check llm.gemini.models in config.yaml"
+            + (f" (offered, e.g.: {', '.join(_suggest_gemini_models(found.offered))})" if found.offered else ""),
+        )
+    if found.available:
+        report.line("OK", "Gemini API", f"key works; models available: {', '.join(found.available)}")
+
+
+def _suggest_gemini_models(offered: Sequence[str], limit: int = 5) -> list[str]:
+    preferred = [m for m in offered if m.startswith("gemini-") and "preview" not in m and "exp" not in m]
+    return (preferred or list(offered))[:limit]
 
 
 # Shown when a stock footage key is missing: where to get one.
@@ -455,8 +547,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--config", default=None, help=f"config file (default: {DEFAULT_CONFIG})")
     run.set_defaults(handler=_cmd_run)
 
-    check = commands.add_parser("check", help="verify secrets, ffmpeg and YouTube credentials")
+    check = commands.add_parser("check", help="verify secrets, ffmpeg, the Gemini key and YouTube credentials")
     check.add_argument("--config", default=None, help=f"config file (default: {DEFAULT_CONFIG})")
+    check.add_argument("--skip-gemini", action="store_true", help="do not call the Gemini API")
     check.add_argument("--skip-youtube", action="store_true", help="do not call the YouTube API")
     check.set_defaults(handler=_cmd_check)
 

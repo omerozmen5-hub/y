@@ -3,7 +3,8 @@
 Stages, in order (see SPEC.md):
 
 1. Load the history and collect recent topics/titles to avoid.
-2. Write the script with Claude (:class:`ytauto.llm.ScriptWriter`).
+2. Write the script with the configured LLM (:class:`ytauto.llm.ScriptWriter`): Google
+   Gemini on its free tier by default, Claude (paid) only if its key is set.
 3. Voice it (:func:`ytauto.tts.synthesize`). If the narration is longer than the
    format allows (:class:`ytauto.tts.NarrationTooLong`, Shorts), it is re-voiced at a
    faster rate (:data:`RATE_LADDER`); if that is not enough, a shorter script is
@@ -22,7 +23,7 @@ deleted; what stays is::
 
     video.mp4        the rendered video
     thumbnail.jpg    custom thumbnail (long videos)
-    script.json      the script Claude wrote
+    script.json      the script the LLM wrote
     captions.ass     the burned-in captions
     metadata.json    the exact title/description/tags/status sent (or, on a dry run,
                      that would be sent) to YouTube
@@ -104,7 +105,7 @@ def run(
     Raises:
         ValueError: unknown ``fmt``.
         ytauto.uploader.AuthError: (not on dry runs) YouTube credentials are missing or
-            rejected; checked before any money is spent on the script.
+            rejected; checked before the script is written (no LLM quota is used).
         PipelineError: the narration stayed too long even after the retries.
         Exception: whatever the failing stage raised (``ScriptError``, ``TTSError``,
             ``FFmpegError``, ``RenderError``, ``UploadError``...), with a note naming the
@@ -122,9 +123,12 @@ def run(
         try:
             result = _run(run_id, workdir, fmt, cfg, dry_run)
         except Exception as exc:
+            # Errors whose message says everything (e.g. the free Gemini quota is used up
+            # for today) are logged without a traceback.
             logger.error(
                 "Run %s failed after %.0fs: %s: %s. Intermediate files are kept in %s",
-                run_id, time.monotonic() - started, type(exc).__name__, exc, workdir, exc_info=True,
+                run_id, time.monotonic() - started, type(exc).__name__, exc, workdir,
+                exc_info=not getattr(exc, "user_facing", False),
             )
             raise
         logger.info(
@@ -145,7 +149,7 @@ def utc_formatter() -> logging.Formatter:
 def _run(run_id: str, workdir: Path, fmt: Format, cfg: Config, dry_run: bool) -> RunResult:
     youtube: uploader.YouTubeUploader | None = None
     if not dry_run:
-        # Fail before paying for a script when the upload cannot work anyway.
+        # Fail before writing a script (LLM quota or money) when the upload cannot work anyway.
         with _stage("YouTube credentials"):
             youtube = _preflight_youtube(cfg)
 
@@ -189,6 +193,8 @@ def _run(run_id: str, workdir: Path, fmt: Format, cfg: Config, dry_run: bool) ->
         thumbnail_path=thumbnail_path,
         duration=round(_video_duration(video_path, narration.total_duration), 3),
         dry_run=dry_run,
+        script_writer=writer.answers[-1].describe() if writer.answers else None,
+        script_paid=writer.paid_answers > 0,
     )
 
     if youtube is None:
@@ -220,7 +226,7 @@ def _preflight_youtube(cfg: Config) -> uploader.YouTubeUploader:
     if missing:
         raise uploader.AuthError(
             f"Missing YouTube credentials: {', '.join(missing)}. Add them as environment variables "
-            "(GitHub: repository secrets; the setup wizard - KURULUM.bat, KURULUM.command or "
+            "(GitHub: repository secrets; the setup wizard - KURULUM.bat, KURULUM.command or bash "
             "kurulum.sh - stores them, or create them with scripts/get_refresh_token.py), or use "
             "a dry run to make a video without uploading it."
         )
