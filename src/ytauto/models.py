@@ -68,3 +68,7 @@ class RunResult(BaseModel):
     url: str | None = None
     duration: float | None = None
     dry_run: bool = False
+    # Who wrote the script, e.g. "Gemini (gemini-4-hydrogen), free".
+    script_writer: str | None = None
+    # True when any script answer of this run came from a paid provider (Claude).
+    script_paid: bool = False

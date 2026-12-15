@@ -1,42 +1,76 @@
-"""Video script generation with Claude.
+"""Video script generation: one LLM call picks a fresh topic *and* writes the script.
 
-One streamed Messages API call picks a fresh topic *and* writes the whole script as
-JSON constrained by a hand-written JSON schema (structured outputs). The parsed
-result is then validated and repaired in Python so it always satisfies YouTube's
+The answer is JSON constrained by a hand-written JSON schema (structured outputs). The
+parsed result is then validated and repaired in Python so it always satisfies YouTube's
 hard limits and the format's scene/length constraints before it reaches TTS.
 
-Error model (all subclasses of :class:`ScriptError`):
+Who writes the script is configurable (``llm.providers``, tried in order; a provider is
+used only when its key is set):
 
-* :class:`MissingApiKeyError` - ``ANTHROPIC_API_KEY`` is not set and the SDK finds no other
-  credentials (such as an ``ant auth login`` profile).
+* ``gemini`` - Google Gemini API, free tier (:mod:`ytauto.gemini`, ``GEMINI_API_KEY``).
+  The default.
+* ``anthropic`` - Claude (:class:`AnthropicProvider`, ``ANTHROPIC_API_KEY``). Optional
+  and paid. One streamed Messages API call with server-side fallback.
+
+Prompts, JSON parsing, repairs and retries with notes (:class:`ScriptWriter`) are shared
+by both. When a provider fails (quota, outage, refusal...), the next configured provider
+is tried, except that a paid provider never stands in for a failure that needs the
+user's attention (``blocks_paid_fallback``, e.g. Gemini rejected the key). The default
+``llm.providers`` is Gemini alone; Claude is used only when it is listed there.
+Every answer is recorded in :attr:`ScriptWriter.answers` (who wrote it, and whether it
+cost money), so a run can report a paid script.
+
+Error model (all subclasses of :class:`ScriptError`, see :mod:`ytauto.llm_base`):
+
+* :class:`MissingApiKeyError` - no provider in ``llm.providers`` has a key.
 * :class:`ScriptRefused` - Claude (and the server-side fallback model) declined. When the
   fallback could not run because the fallback model was rate limited or overloaded
   (``stop_details.recommended_model`` is set), the request is first retried once directly
   on that model.
 * :class:`ScriptTruncated` - output hit ``max_tokens`` / the context window.
-* :class:`LLMRequestError` - API or network failure that survived the retries.
+* :class:`LLMRequestError` - API or network failure that survived the retries (Gemini:
+  :class:`ytauto.gemini.GeminiError` and its subclasses, e.g. ``GeminiQuotaExhausted``).
+* :class:`LLMProvidersFailed` - more than one provider was tried and all of them failed.
 * :class:`ScriptValidationError` - no usable script after the allowed attempts.
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import random
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import anthropic
+import requests
 from anthropic.types.beta import BetaMessage
 from pydantic import ValidationError
 
-from .config import Config, FormatCfg
+from . import gemini
+from .config import AnthropicCfg, Config, FormatCfg
+from .llm_base import (
+    MAX_ATTEMPTS,
+    LLMProvider,
+    LLMProvidersFailed,
+    LLMRequest,
+    LLMRequestError,
+    LLMResponse,
+    MissingApiKeyError,
+    ScriptError,
+    ScriptProblem,
+    ScriptRefused,
+    ScriptTruncated,
+    ScriptValidationError,
+)
 from .models import Format, Scene, VideoScript
 
 log = logging.getLogger(__name__)
 
-# --- API settings -----------------------------------------------------------------
+# --- Claude API settings ----------------------------------------------------------------
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 SDK_MAX_RETRIES = 3  # SDK-level retries (with backoff) for failures before the stream opens
 REQUEST_TIMEOUT = anthropic.Timeout(600.0, connect=10.0)
@@ -48,7 +82,6 @@ BACKOFF_MAX_SECONDS = 60.0
 REFUSAL_RETRY_DELAY_SECONDS = 10.0
 
 # --- script constraints -------------------------------------------------------------
-MAX_ATTEMPTS = 3  # total generation attempts when the output fails validation
 YOUTUBE_TITLE_MAX = 100  # YouTube hard limit
 SHORTS_HASHTAG = "#Shorts"
 DESCRIPTION_MAX = 4500  # YouTube hard limit is 5000 bytes; leave room for appended hashtags/credits
@@ -68,46 +101,30 @@ _SHORTS_RE = re.compile(r"(?<!\w)#shorts(?!\w)", re.IGNORECASE)
 _TRAILING_JUNK = " \t\n,;:-–—|/&([{"
 _TERM_STRIP = " \t\n.,;:!?\"'`()[]{}"
 
+# The old private name of ScriptProblem (kept for code that imported it).
+_ScriptProblem = ScriptProblem
 
-# --- errors ---------------------------------------------------------------------------
-class ScriptError(RuntimeError):
-    """Base class for every failure of :class:`ScriptWriter`."""
-
-
-class MissingApiKeyError(ScriptError):
-    """No Anthropic credentials: ``ANTHROPIC_API_KEY`` is unset and the SDK found none either."""
-
-
-class ScriptRefused(ScriptError):
-    """Claude declined the request (``stop_reason == "refusal"``)."""
-
-    def __init__(self, message: str, *, category: str | None = None, explanation: str | None = None) -> None:
-        super().__init__(message)
-        self.category = category
-        self.explanation = explanation
-
-
-class ScriptTruncated(ScriptError):
-    """The response was cut off (``max_tokens`` or context window) before the JSON was complete."""
-
-
-class LLMRequestError(ScriptError):
-    """The Claude API request failed (authentication, bad request, network, overload...)."""
-
-
-class ScriptValidationError(ScriptError):
-    """Claude did not produce a usable script within the allowed attempts."""
-
-
-class _ScriptProblem(Exception):
-    """A defect in one generated script that a fresh attempt may fix."""
-
-    def __init__(self, kind: str, message: str, note: str, *, max_retries: int = MAX_ATTEMPTS - 1) -> None:
-        super().__init__(message)
-        self.kind = kind
-        self.message = message
-        self.note = note  # added to the next attempt's prompt
-        self.max_retries = max_retries
+__all__ = [
+    "AnthropicProvider",
+    "ScriptAnswer",
+    "LLMProvider",
+    "LLMProvidersFailed",
+    "LLMRequest",
+    "LLMRequestError",
+    "LLMResponse",
+    "MAX_ATTEMPTS",
+    "MissingApiKeyError",
+    "SCRIPT_SCHEMA",
+    "ScriptError",
+    "ScriptProblem",
+    "ScriptRefused",
+    "ScriptTruncated",
+    "ScriptValidationError",
+    "ScriptWriter",
+    "count_words",
+    "describe_credentials",
+    "max_short_words",
+]
 
 
 # --- structured-output schema ----------------------------------------------------------
@@ -340,12 +357,37 @@ def _json_candidates(message: BetaMessage) -> list[str]:
     return unique
 
 
-class ScriptWriter:
-    """Writes a :class:`VideoScript` for one video with Claude.
+@dataclass(frozen=True)
+class ScriptAnswer:
+    """One answer a provider gave (whether or not its script passed validation)."""
 
-    ``client`` and ``sleep`` can be injected (tests, custom transports); by default
-    a client is built from ``cfg.secrets.anthropic_api_key`` or, if that is unset, from
-    the credentials the Anthropic SDK resolves itself (e.g. ``ant auth login``).
+    provider: str  # display name, e.g. "Gemini"
+    model: str
+    paid: bool
+
+    def describe(self) -> str:
+        """E.g. ``"Gemini (gemini-4-hydrogen), free"`` or ``"Claude (claude-opus-5-5), PAID"``."""
+        return f"{self.provider} ({self.model}), {'PAID' if self.paid else 'free'}"
+
+
+class ScriptWriter:
+    """Writes a :class:`VideoScript` for one video with the configured LLM providers.
+
+    ``cfg.llm.providers`` are tried in order; a provider is used only when it has
+    credentials: Gemini needs ``cfg.secrets.gemini_api_key``; Claude takes
+    ``cfg.secrets.anthropic_api_key`` or, if that is unset, the credentials the Anthropic
+    SDK resolves itself (e.g. ``ant auth login``, for local runs).
+
+    ``client`` (an Anthropic client), ``session`` (the ``requests.Session`` Gemini uses)
+    and ``sleep`` can be injected (tests, custom transports), as can a ready-made list of
+    ``providers``.
+
+    :attr:`answers` lists every answer received, in order (the last one wrote the script
+    :meth:`write` returned last).
+
+    Raises:
+        MissingApiKeyError: no configured provider has credentials.
+        ytauto.gemini.GeminiAuthError: GEMINI_API_KEY has characters no key can have.
     """
 
     def __init__(
@@ -353,13 +395,31 @@ class ScriptWriter:
         cfg: Config,
         *,
         client: anthropic.Anthropic | None = None,
+        session: requests.Session | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        providers: Sequence[LLMProvider] | None = None,
     ) -> None:
         self.cfg = cfg
         self._sleep = sleep
-        if client is None:
-            client = _build_client(cfg.secrets.anthropic_api_key)
-        self._client = client
+        if providers is None:
+            providers = _build_providers(cfg, client=client, session=session, sleep=sleep)
+        if not providers:
+            raise MissingApiKeyError(_missing_key_help(cfg))
+        self.providers: list[LLMProvider] = list(providers)
+        self.answers: list[ScriptAnswer] = []
+        log.info("Script writer: %s", "; then ".join(p.describe() for p in self.providers))
+
+    @property
+    def paid_answers(self) -> int:
+        """How many answers so far came from a paid provider (each one cost money)."""
+        return sum(1 for answer in self.answers if answer.paid)
+
+    def provider(self, name: str) -> LLMProvider:
+        """The provider called ``name`` (``"gemini"`` or ``"anthropic"``)."""
+        for item in self.providers:
+            if item.name == name:
+                return item
+        raise KeyError(f"provider {name!r} is not in use (check llm.providers and its API key)")
 
     # ------------------------------------------------------------------ public API
     def write(self, fmt: Format, avoid: Sequence[str] = (), *, notes: Sequence[str] = ()) -> VideoScript:
@@ -384,24 +444,33 @@ class ScriptWriter:
         retries: dict[str, int] = {}
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            user = self._user_prompt(fmt, avoid_list, notes_list)
-            log.info("Requesting %s script from %s (attempt %d/%d).", fmt, self.cfg.llm.model, attempt, MAX_ATTEMPTS)
-            message = self._request(system, user)
+            request = LLMRequest(
+                fmt=fmt,
+                system=system,
+                user=functools.partial(self._user_prompt_with, fmt, avoid_list, list(notes_list)),
+                schema=SCRIPT_SCHEMA,
+            )
+            log.info("Requesting %s script (attempt %d/%d).", fmt, attempt, MAX_ATTEMPTS)
+            label = "The AI"
             try:
-                script = self._repair(self._parse(message), fmt, fcfg)
-            except _ScriptProblem as problem:
+                response = self._generate(request)
+                label = response.provider
+                script = self._repair(self._parse(response.texts), fmt, fcfg)
+            except ScriptProblem as problem:
                 used = retries.get(problem.kind, 0)
                 log.warning("Attempt %d produced an unusable %s script: %s", attempt, fmt, problem.message)
                 if attempt >= MAX_ATTEMPTS or used >= problem.max_retries:
                     raise ScriptValidationError(
-                        f"Claude did not produce a usable {fmt} script after {attempt} attempt(s): {problem.message}"
+                        f"{label} did not produce a usable {fmt} script after {attempt} attempt(s): {problem.message}"
                     ) from problem
                 retries[problem.kind] = used + 1
                 if problem.note not in notes_list:
                     notes_list.append(problem.note)
                 continue
             log.info(
-                "Script ready: topic=%r, title=%r, %d scenes, %d words.",
+                "Script ready (%s, %s): topic=%r, title=%r, %d scenes, %d words.",
+                response.provider,
+                response.model,
                 script.topic,
                 script.title,
                 len(script.scenes),
@@ -409,6 +478,54 @@ class ScriptWriter:
             )
             return script
         raise AssertionError("unreachable: the attempt loop always returns or raises")
+
+    def _generate(self, request: LLMRequest) -> LLMResponse:
+        """Ask the providers in order; the first answer wins.
+
+        A provider error is logged and the next provider is tried, but a paid provider is
+        skipped after an error with ``blocks_paid_fallback`` (it needs fixing, and paying
+        for every video meanwhile is not a fix). ``ScriptProblem`` (an answer that ended
+        unexpectedly) is not a provider failure: it goes back to :meth:`write`, which asks
+        again with a note.
+        """
+        failures: list[tuple[str, ScriptError]] = []
+        blocking: ScriptError | None = None  # the first failure a paid provider must not cover
+        for position, provider in enumerate(self.providers):
+            if blocking is not None and provider.paid:
+                continue
+            try:
+                response = provider.generate(request)
+            except ScriptError as exc:
+                failures.append((provider.label, exc))
+                if blocking is None and exc.blocks_paid_fallback:
+                    blocking = exc
+                skipped = [p.label for p in self.providers[position + 1:] if blocking is not None and p.paid]
+                following = [p for p in self.providers[position + 1:] if blocking is None or not p.paid]
+                if following:
+                    log.error(
+                        "%s could not write the script (%s: %s); falling back to %s.",
+                        provider.label, type(exc).__name__, exc, following[0].label,
+                    )
+                if skipped:
+                    log.error(
+                        "Not falling back to %s, which is paid: this problem must be fixed instead (a paid "
+                        "fallback would bill every video until then).",
+                        " or ".join(dict.fromkeys(skipped)),
+                    )
+                continue
+            answer = ScriptAnswer(provider=response.provider, model=response.model, paid=provider.paid)
+            self.answers.append(answer)
+            if answer.paid:
+                log.warning(
+                    "This answer was written by %s: it costs money. To keep the channel free, remove '%s' "
+                    "from llm.providers in config.yaml (Gemini alone is free).",
+                    answer.describe(), provider.name,
+                )
+            return response
+        if len(failures) == 1:
+            raise failures[0][1]
+        listed = " | ".join(f"{label}: {type(exc).__name__}: {exc}" for label, exc in failures)
+        raise LLMProvidersFailed(f"Every script writer failed. {listed}", failures) from failures[-1][1]
 
     # ------------------------------------------------------------------ prompts
     def _system_prompt(self, fmt: Format, fcfg: FormatCfg) -> str:
@@ -510,153 +627,37 @@ Return only the JSON object described by the output schema."""
             parts.append(f"Important: a previous attempt was rejected. Avoid these problems:\n{listed}")
         return "\n\n".join(parts)
 
-    # ------------------------------------------------------------------ API call
-    def _request(self, system: str, user: str) -> BetaMessage:
-        """Stream one request (with server-side fallback) and return the final message.
-
-        Transient failures are retried (:meth:`_send`). A refusal that names a
-        ``stop_details.recommended_model`` is temporary: the fallback model was rate limited
-        or overloaded, so the server could not run the fallback. After a pause the same
-        request is sent once directly to that model (without ``fallbacks``). If that retry
-        fails with an API error, the original refusal is returned (and reported by
-        :meth:`_parse`).
-        """
-        llm = self.cfg.llm
-        params: dict[str, Any] = {
-            "model": llm.model,
-            "max_tokens": llm.max_tokens,
-            "betas": [FALLBACK_BETA],
-            "fallbacks": "default",
-            "thinking": {"type": "adaptive"},
-            "output_config": {
-                "effort": llm.effort,
-                "format": {"type": "json_schema", "schema": SCRIPT_SCHEMA},
-            },
-            "system": system,
-            "messages": [{"role": "user", "content": user}],
-        }
-        message = self._send(params)
-        recommended = _recommended_model(message)
-        if recommended is None:
-            return message
-
-        delay = REFUSAL_RETRY_DELAY_SECONDS * random.uniform(0.8, 1.2)
-        log.warning(
-            "%s declined the request and the server-side fallback model %s was unavailable (rate limited "
-            "or overloaded); retrying directly on %s in %.0fs.",
-            message.model,
-            recommended,
-            recommended,
-            delay,
-        )
-        self._sleep(delay)
-        direct = {key: value for key, value in params.items() if key not in ("betas", "fallbacks")}
-        direct["model"] = recommended
-        try:
-            return self._send(direct)
-        except LLMRequestError as exc:
-            log.error("The direct retry on %s failed: %s", recommended, exc)
-            return message
-
-    def _send(self, params: dict[str, Any]) -> BetaMessage:
-        """Stream one request and return the final message, retrying transient failures."""
-        for attempt in range(1, NETWORK_ATTEMPTS + 1):
-            try:
-                with self._client.beta.messages.stream(**params) as stream:
-                    message = stream.get_final_message()
-            except anthropic.APIError as exc:
-                if _is_transient(exc) and attempt < NETWORK_ATTEMPTS:
-                    delay = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 3 ** (attempt - 1))
-                    delay *= random.uniform(0.8, 1.2)
-                    log.warning(
-                        "Claude request failed (%s); retrying in %.0fs (attempt %d/%d).",
-                        _describe_error(exc),
-                        delay,
-                        attempt,
-                        NETWORK_ATTEMPTS,
-                    )
-                    self._sleep(delay)
-                    continue
-                raise LLMRequestError(self._error_message(exc, str(params["model"]))) from exc
-            except anthropic.AnthropicError as exc:  # e.g. credential problems raised by the SDK
-                raise LLMRequestError(f"Claude request failed: {exc}") from exc
-            _log_usage(message)
-            return message
-        raise AssertionError("unreachable: the retry loop always returns or raises")
-
-    def _error_message(self, exc: anthropic.APIError, model: str) -> str:
-        detail = _describe_error(exc)
-        if isinstance(exc, anthropic.AuthenticationError):
-            return f"Claude rejected the API key ({detail}). Check the ANTHROPIC_API_KEY secret."
-        if isinstance(exc, anthropic.PermissionDeniedError):
-            return f"The API key is not allowed to use model {model!r} or this feature ({detail})."
-        if isinstance(exc, anthropic.NotFoundError):
-            return f"Model {model!r} was not found ({detail}). Check llm.model in config.yaml."
-        if isinstance(exc, anthropic.BadRequestError):
-            return f"Claude rejected the request as invalid ({detail})."
-        if isinstance(exc, anthropic.APIConnectionError):
-            return f"Could not reach the Claude API after {NETWORK_ATTEMPTS} attempts ({detail})."
-        if _is_transient(exc):
-            return f"Claude API kept failing after {NETWORK_ATTEMPTS} attempts ({detail})."
-        return f"Claude request failed ({detail})."
+    def _user_prompt_with(
+        self, fmt: Format, avoid: Sequence[str], notes: Sequence[str], extra: Sequence[str]
+    ) -> str:
+        """:meth:`_user_prompt` with a provider's ``extra`` notes added to ``notes``."""
+        return self._user_prompt(fmt, avoid, _merge_notes(notes, extra))
 
     # ------------------------------------------------------------------ parsing
-    def _parse(self, message: BetaMessage) -> VideoScript:
-        stop = message.stop_reason
-        if stop == "refusal":
-            details = message.stop_details
-            category = details.category if details is not None else None
-            explanation = details.explanation if details is not None else None
-            text = f"Claude ({message.model}) declined to write the script (category: {category or 'unspecified'})"
-            if explanation:
-                text += f": {explanation}"
-            if details is not None and details.recommended_model:
-                # _request already retried on that model; the retry failed with an API error.
-                text += (
-                    f". The server-side fallback model {details.recommended_model} was unavailable (rate "
-                    "limited or overloaded) and a direct retry on it failed too; run again later"
-                )
-            else:
-                text += ". Server-side fallback was requested, but no fallback model produced an answer"
-            raise ScriptRefused(text + ".", category=category, explanation=explanation)
-        if stop == "max_tokens":
-            raise ScriptTruncated(
-                f"Claude hit max_tokens={self.cfg.llm.max_tokens} before finishing the script "
-                f"(output_tokens={message.usage.output_tokens}). Increase llm.max_tokens or lower "
-                "llm.effort in config.yaml."
-            )
-        if stop == "model_context_window_exceeded":
-            raise ScriptTruncated("The request exceeded the model's context window before the script was finished.")
-        if stop not in _STOP_OK:
-            raise _ScriptProblem(
-                "stop_reason",
-                f"unexpected stop_reason {stop!r}",
-                "Answer in a single response containing only the JSON object.",
-            )
-
-        candidates = _json_candidates(message)
-        if not candidates:
-            raise _ScriptProblem(
+    def _parse(self, texts: Sequence[str]) -> VideoScript:
+        """The first of ``texts`` that is a JSON object, validated as a :class:`VideoScript`."""
+        if not texts:
+            raise ScriptProblem(
                 "invalid_json",
-                "the response contained no text block",
+                "the response contained no text",
                 "Return the JSON object as your answer.",
             )
         data: Any = None
         error = "no candidate text"
-        for text in candidates:
+        for text in texts:
             try:
                 data = json.loads(_strip_code_fence(text))
                 break
             except json.JSONDecodeError as exc:
                 error = str(exc)
         else:
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "invalid_json",
                 f"the response is not valid JSON ({error})",
                 "Return exactly one complete, valid JSON object that matches the output schema.",
             )
         if not isinstance(data, dict):
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "invalid_json",
                 f"expected a JSON object, got {type(data).__name__}",
                 "Return exactly one JSON object (not a list or string) that matches the output schema.",
@@ -667,7 +668,7 @@ Return only the JSON object described by the output schema."""
             summary = "; ".join(
                 f"{'.'.join(str(p) for p in err['loc']) or '<root>'}: {err['msg']}" for err in exc.errors()[:5]
             )
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "schema",
                 f"the JSON does not match the script schema ({summary})",
                 f"The JSON must match the output schema exactly (problems last time: {summary}).",
@@ -675,10 +676,10 @@ Return only the JSON object described by the output schema."""
 
     # ------------------------------------------------------------------ repair
     def _repair(self, script: VideoScript, fmt: Format, fcfg: FormatCfg) -> VideoScript:
-        """Enforce YouTube limits and the format's constraints; raise _ScriptProblem if unfixable."""
+        """Enforce YouTube limits and the format's constraints; raise ScriptProblem if unfixable."""
         title = _fit_title(script.title, fmt)
         if not title:
-            raise _ScriptProblem("title", "the title is empty", "The title must not be empty.")
+            raise ScriptProblem("title", "the title is empty", "The title must not be empty.")
 
         topic = _one_line(script.topic) or _one_line(_SHORTS_RE.sub(" ", title))
         topic = _truncate_on_word(topic, AVOID_ITEM_MAX_CHARS)
@@ -701,7 +702,7 @@ Return only the JSON object described by the output schema."""
         total_words = sum(count_words(s.narration) for s in scenes)
         limit = max_short_words(fcfg) if fmt == "short" else None
         if limit is not None and total_words > limit:
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "too_long",
                 f"the narration has {total_words} words; a {fmt} allows at most {limit}",
                 f"The previous script was {total_words} words, too long for the time limit. Keep the total "
@@ -730,7 +731,7 @@ Return only the JSON object described by the output schema."""
                 cleaned.append((narration, _clean_terms(scene.search_terms)))
 
         if cleaned and not any(terms for _, terms in cleaned):
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "search_terms",
                 "no scene has usable search_terms",
                 "Every scene needs 2-4 concrete English stock-footage search terms.",
@@ -748,7 +749,7 @@ Return only the JSON object described by the output schema."""
             log.info("Merging %d scenes down to the maximum of %d.", len(scenes), fcfg.max_scenes)
             scenes = _merge_scenes(scenes, fcfg.max_scenes)
         if len(scenes) < fcfg.min_scenes:
-            raise _ScriptProblem(
+            raise ScriptProblem(
                 "too_few_scenes",
                 f"the script has {len(scenes)} non-empty scenes; at least {fcfg.min_scenes} are required",
                 f"Split the narration into {fcfg.min_scenes}-{fcfg.max_scenes} scenes of 1-3 sentences each "
@@ -758,7 +759,222 @@ Return only the JSON object described by the output schema."""
         return scenes
 
 
+class AnthropicProvider:
+    """Claude (optional, paid): one streamed Messages API call with server-side fallback.
+
+    Transient failures are retried (:meth:`_send`); a refusal that names a
+    ``stop_details.recommended_model`` is retried once directly on that model.
+    """
+
+    name = "anthropic"
+    label = "Claude"
+    paid = True
+
+    def __init__(
+        self,
+        cfg: AnthropicCfg,
+        client: anthropic.Anthropic,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.cfg = cfg
+        self.client = client
+        self._sleep = sleep
+
+    def describe(self) -> str:
+        return f"{self.label} ({self.cfg.model}, paid)"
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        message = self._request(request.system, request.user(()), request.schema)
+        self._check_stop(message)
+        texts = _json_candidates(message)
+        if not texts:
+            raise ScriptProblem(
+                "invalid_json",
+                "the response contained no text block",
+                "Return the JSON object as your answer.",
+            )
+        return LLMResponse(texts=texts, provider=self.label, model=message.model)
+
+    # ------------------------------------------------------------------ API call
+    def _request(self, system: str, user: str, schema: dict[str, Any]) -> BetaMessage:
+        """Stream one request (with server-side fallback) and return the final message.
+
+        Transient failures are retried (:meth:`_send`). A refusal that names a
+        ``stop_details.recommended_model`` is temporary: the fallback model was rate limited
+        or overloaded, so the server could not run the fallback. After a pause the same
+        request is sent once directly to that model (without ``fallbacks``). If that retry
+        fails with an API error, the original refusal is returned (and reported by
+        :meth:`_check_stop`).
+        """
+        params: dict[str, Any] = {
+            "model": self.cfg.model,
+            "max_tokens": self.cfg.max_tokens,
+            "betas": [FALLBACK_BETA],
+            "fallbacks": "default",
+            "thinking": {"type": "adaptive"},
+            "output_config": {
+                "effort": self.cfg.effort,
+                "format": {"type": "json_schema", "schema": schema},
+            },
+            "system": system,
+            "messages": [{"role": "user", "content": user}],
+        }
+        log.info("Claude: requesting the script from %s (effort %s)", self.cfg.model, self.cfg.effort)
+        message = self._send(params)
+        recommended = _recommended_model(message)
+        if recommended is None:
+            return message
+
+        delay = REFUSAL_RETRY_DELAY_SECONDS * random.uniform(0.8, 1.2)
+        log.warning(
+            "%s declined the request and the server-side fallback model %s was unavailable (rate limited "
+            "or overloaded); retrying directly on %s in %.0fs.",
+            message.model,
+            recommended,
+            recommended,
+            delay,
+        )
+        self._sleep(delay)
+        direct = {key: value for key, value in params.items() if key not in ("betas", "fallbacks")}
+        direct["model"] = recommended
+        try:
+            return self._send(direct)
+        except LLMRequestError as exc:
+            log.error("The direct retry on %s failed: %s", recommended, exc)
+            return message
+
+    def _send(self, params: dict[str, Any]) -> BetaMessage:
+        """Stream one request and return the final message, retrying transient failures."""
+        for attempt in range(1, NETWORK_ATTEMPTS + 1):
+            try:
+                with self.client.beta.messages.stream(**params) as stream:
+                    message = stream.get_final_message()
+            except anthropic.APIError as exc:
+                if _is_transient(exc) and attempt < NETWORK_ATTEMPTS:
+                    delay = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 3 ** (attempt - 1))
+                    delay *= random.uniform(0.8, 1.2)
+                    log.warning(
+                        "Claude request failed (%s); retrying in %.0fs (attempt %d/%d).",
+                        _describe_error(exc),
+                        delay,
+                        attempt,
+                        NETWORK_ATTEMPTS,
+                    )
+                    self._sleep(delay)
+                    continue
+                raise LLMRequestError(self._error_message(exc, str(params["model"]))) from exc
+            except anthropic.AnthropicError as exc:  # e.g. credential problems raised by the SDK
+                raise LLMRequestError(f"Claude request failed: {exc}") from exc
+            _log_usage(message)
+            return message
+        raise AssertionError("unreachable: the retry loop always returns or raises")
+
+    def _error_message(self, exc: anthropic.APIError, model: str) -> str:
+        detail = _describe_error(exc)
+        if isinstance(exc, anthropic.AuthenticationError):
+            return f"Claude rejected the API key ({detail}). Check the ANTHROPIC_API_KEY secret."
+        if isinstance(exc, anthropic.PermissionDeniedError):
+            return f"The API key is not allowed to use model {model!r} or this feature ({detail})."
+        if isinstance(exc, anthropic.NotFoundError):
+            return f"Model {model!r} was not found ({detail}). Check llm.anthropic.model in config.yaml."
+        if isinstance(exc, anthropic.BadRequestError):
+            return f"Claude rejected the request as invalid ({detail})."
+        if isinstance(exc, anthropic.APIConnectionError):
+            return f"Could not reach the Claude API after {NETWORK_ATTEMPTS} attempts ({detail})."
+        if _is_transient(exc):
+            return f"Claude API kept failing after {NETWORK_ATTEMPTS} attempts ({detail})."
+        return f"Claude request failed ({detail})."
+
+    # ------------------------------------------------------------------ stop reasons
+    def _check_stop(self, message: BetaMessage) -> None:
+        stop = message.stop_reason
+        if stop == "refusal":
+            details = message.stop_details
+            category = details.category if details is not None else None
+            explanation = details.explanation if details is not None else None
+            text = f"Claude ({message.model}) declined to write the script (category: {category or 'unspecified'})"
+            if explanation:
+                text += f": {explanation}"
+            if details is not None and details.recommended_model:
+                # _request already retried on that model; the retry failed with an API error.
+                text += (
+                    f". The server-side fallback model {details.recommended_model} was unavailable (rate "
+                    "limited or overloaded) and a direct retry on it failed too; run again later"
+                )
+            else:
+                text += ". Server-side fallback was requested, but no fallback model produced an answer"
+            raise ScriptRefused(text + ".", category=category, explanation=explanation)
+        if stop == "max_tokens":
+            raise ScriptTruncated(
+                f"Claude hit max_tokens={self.cfg.max_tokens} before finishing the script "
+                f"(output_tokens={message.usage.output_tokens}). Increase llm.anthropic.max_tokens or "
+                "lower llm.anthropic.effort in config.yaml."
+            )
+        if stop == "model_context_window_exceeded":
+            raise ScriptTruncated("The request exceeded the model's context window before the script was finished.")
+        if stop not in _STOP_OK:
+            raise ScriptProblem(
+                "stop_reason",
+                f"unexpected stop_reason {stop!r}",
+                "Answer in a single response containing only the JSON object.",
+            )
+
+
 # --- module helpers ------------------------------------------------------------------------
+def _merge_notes(notes: Sequence[str], extra: Iterable[str]) -> list[str]:
+    merged = list(notes)
+    for note in extra:
+        text = _one_line(note) if isinstance(note, str) else ""
+        if text and text not in merged:
+            merged.append(text)
+    return merged
+
+
+def _build_providers(
+    cfg: Config,
+    *,
+    client: anthropic.Anthropic | None = None,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[LLMProvider]:
+    """The providers of ``cfg.llm.providers`` (in order) that have credentials."""
+    providers: list[LLMProvider] = []
+    for name in cfg.llm.providers:
+        if name == "gemini":
+            key = (cfg.secrets.gemini_api_key or "").strip()
+            if gemini.clean_api_key(key):
+                providers.append(gemini.GeminiProvider(key, cfg.llm.gemini, session=session, sleep=sleep))
+            else:
+                log.info("GEMINI_API_KEY is not set; Gemini is not used.")
+        elif name == "anthropic":
+            anthropic_client = client
+            if anthropic_client is None:
+                try:
+                    anthropic_client = _build_client(cfg.secrets.anthropic_api_key)
+                except MissingApiKeyError:
+                    log.info("ANTHROPIC_API_KEY is not set; Claude (optional, paid) is not used.")
+                    continue
+            providers.append(AnthropicProvider(cfg.llm.anthropic, anthropic_client, sleep=sleep))
+    return providers
+
+
+def _missing_key_help(cfg: Config) -> str:
+    listed = ", ".join(cfg.llm.providers)
+    text = (
+        "No API key for writing the scripts is set. Set GEMINI_API_KEY: a free key from "
+        f"{gemini.KEY_PAGE_URL} (on GitHub add it as a repository secret; the setup wizard - "
+        "KURULUM.bat, KURULUM.command or bash kurulum.sh - does it for you)."
+    )
+    if "gemini" not in cfg.llm.providers:
+        text += f" Also add 'gemini' to llm.providers in config.yaml (now: {listed})."
+    if "anthropic" in cfg.llm.providers:
+        text += (
+            " ANTHROPIC_API_KEY (Claude) is optional and paid; locally, `ant auth login` also works for Claude."
+        )
+    return text
+
+
 _NO_CREDENTIALS_HELP = (
     "No Anthropic credentials found. Set ANTHROPIC_API_KEY (create a key at "
     "https://console.anthropic.com; on GitHub Actions add it as a repository secret), or, "

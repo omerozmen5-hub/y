@@ -40,15 +40,17 @@ COMMAND = REPO_ROOT / "KURULUM.command"
 
 LOGIN = "testuser"
 USER_ID = 424242
-ANTHROPIC_KEY = "sk-ant-api03-TESTKEY-" + "a" * 40
+GEMINI_KEY = "AIzaSyD-TESTKEY_" + "c" * 23  # 39 characters, like a real Google API key
+ANTHROPIC_KEY = "sk-ant-api03-TESTKEY-" + "a" * 40  # an old secret from before Gemini
 PIXABAY_KEY = "48151623-0123456789abcdef01234"
 PEXELS_KEY = "pexelsTESTkey" + "b" * 30
 YT_CLIENT_ID = "1234-testclient.apps.googleusercontent.com"
 YT_CLIENT_SECRET = "GOCSPX-test-client-secret-value"
 YT_REFRESH_TOKEN = "1//0test-refresh-token-" + "x" * 30
 # Values that must never be printed or put on a command line.
-PRIVATE_VALUES = (ANTHROPIC_KEY, PIXABAY_KEY, PEXELS_KEY, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)
+PRIVATE_VALUES = (GEMINI_KEY, ANTHROPIC_KEY, PIXABAY_KEY, PEXELS_KEY, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)
 RUN_ID = 777
+REPO_DESCRIPTION = "Otomatik YouTube kanalı (ytauto)"  # what the wizard gives every repo it creates
 
 needs_posix = pytest.mark.skipif(os.name == "nt", reason="the fake gh is a POSIX script")
 
@@ -163,6 +165,19 @@ def main(argv):
                           "viewerPermission": repo["permission"],
                           "defaultBranchRef": {"name": head if heads else ""}}))
         return 0
+    if argv[:2] == ["repo", "list"]:
+        owner, fields = argv[2], opt(argv, "--json").split(",")
+        limit = int(opt(argv, "--limit") or 30)
+        items = []
+        for full, repo in state["repos"].items():
+            if full.split("/")[0] != owner:
+                continue
+            values = {"name": full.split("/")[1], "nameWithOwner": full,
+                      "description": repo.get("description", ""), "isFork": repo.get("isFork", False),
+                      "isArchived": repo.get("isArchived", False), "pushedAt": repo.get("pushedAt")}
+            items.append({f: values[f] for f in fields})
+        print(json.dumps(items[:limit]))
+        return 0
     if argv[:2] == ["repo", "create"]:
         name = argv[2]
         full = f"{login}/{name}"
@@ -173,7 +188,9 @@ def main(argv):
         path = bare(state, full)
         path.parent.mkdir(parents=True, exist_ok=True)
         git("init", "-q", "--bare", "-b", "main", str(path))
-        state["repos"][full] = {"permission": "ADMIN", "private": "--private" in argv}
+        state["repos"][full] = {"permission": "ADMIN", "private": "--private" in argv,
+                                "description": opt(argv, "--description") or "",
+                                "pushedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         save(state)
         print(f"https://github.com/{full}")
         source, remote = opt(argv, "--source"), opt(argv, "--remote")
@@ -193,6 +210,15 @@ def main(argv):
         if "--body" in argv or "-b" in argv:
             return err("fake gh: secret values must come from stdin", 2)
         state["secrets"].setdefault(opt(argv, "--repo"), {})[argv[2]] = stdin
+        save(state)
+        return 0
+    if argv[:2] == ["secret", "delete"]:
+        if opt(argv, "--app") != "actions":
+            return err("fake gh: --app actions is required", 2)
+        stored = state["secrets"].get(opt(argv, "--repo"), {})
+        if argv[2] not in stored:
+            return err(f"failed to delete secret {argv[2]}: HTTP 404: Not Found")
+        del stored[argv[2]]
         save(state)
         return 0
     run = state["run"]
@@ -221,6 +247,10 @@ def main(argv):
         logs = dest / f"ytauto-{argv[2]}-1" / "20261214-120000-short" / "run.log"
         logs.parent.mkdir(parents=True, exist_ok=True)
         logs.write_text("ok", encoding="utf-8")
+        writer = "Claude (claude-opus-5-5), PAID" if run.get("paid") else "Gemini (gemini-4-hydrogen), free"
+        result = {"run_id": "20261214-120000-short", "format": "short", "title": "T", "topic": "t",
+                  "dry_run": True, "script_writer": writer, "script_paid": bool(run.get("paid"))}
+        (logs.parent / "result.json").write_text(json.dumps(result), encoding="utf-8")
         return 0
     return err(f"fake gh: unsupported command {argv}", 64)
 
@@ -242,9 +272,11 @@ class Prompter:
     def __init__(self, rules: Sequence[tuple[str, Answer | list[Answer]]]) -> None:
         self.rules = [(re.compile(pattern), list(a) if isinstance(a, list) else [a]) for pattern, a in rules]
         self.asked: list[str] = []
+        self.kwargs: list[dict[str, Any]] = []
 
-    def __call__(self, prompt: str = "") -> str:
+    def __call__(self, prompt: str = "", **kwargs: Any) -> str:
         self.asked.append(prompt)
+        self.kwargs.append(kwargs)
         for pattern, answers in self.rules:
             if pattern.search(prompt):
                 answer = answers.pop(0) if len(answers) > 1 else answers[0]
@@ -268,6 +300,7 @@ class World:
     opened_urls: list[str] = field(default_factory=list)
     opened_files: list[Path] = field(default_factory=list)
     key_checks: list[str] = field(default_factory=list)
+    clipboard: str | None = None  # what the (fake) clipboard holds
 
     @property
     def state(self) -> dict[str, Any]:
@@ -365,9 +398,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     monkeypatch.setattr(wiz.webbrowser, "open", fake_open)
     monkeypatch.setattr(wiz, "open_file", lambda path: w.opened_files.append(path))
 
-    def fake_anthropic(key: str) -> str | None:
-        w.key_checks.append(f"anthropic:{key}")
-        return None
+    def fake_gemini(key: str) -> Any:
+        w.key_checks.append(f"gemini:{key}")
+        return wiz.KeyCheck("ok")
 
     def fake_pixabay(key: str) -> Any:
         w.key_checks.append(f"pixabay:{key}")
@@ -381,7 +414,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         assert (client_id, client_secret, refresh) == (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)
         return "Test Kanal", "UC0123456789"
 
-    monkeypatch.setattr(wiz, "validate_anthropic_key", fake_anthropic)
+    monkeypatch.setattr(wiz, "validate_gemini_key", fake_gemini)
+    monkeypatch.setattr(wiz, "read_clipboard", lambda: w.clipboard)  # never the real clipboard
     monkeypatch.setattr(wiz, "validate_pixabay_key", fake_pixabay)
     monkeypatch.setattr(wiz, "youtube_authorize", fake_authorize)
     monkeypatch.setattr(wiz, "youtube_channel", fake_channel)
@@ -432,7 +466,7 @@ FIRST_RUN_INPUTS: list[tuple[str, Answer | list[Answer]]] = [
     (r"Deneme videosu üretilsin mi", ""),
 ]
 FIRST_RUN_SECRETS: list[tuple[str, Answer | list[Answer]]] = [
-    (r"Anthropic API anahtarı", ANTHROPIC_KEY),
+    (r"Gemini API anahtarı", GEMINI_KEY),
     (r"Pixabay API anahtarı", PIXABAY_KEY),
 ]
 
@@ -475,7 +509,7 @@ def test_full_setup_then_idempotent_rerun(world: World, monkeypatch: pytest.Monk
     assert git("config", "--local", "user.email", cwd=world.project) == f"{USER_ID}+{LOGIN}@users.noreply.github.com"
 
     # Secrets: correct names, values only through stdin.
-    expected = {"ANTHROPIC_API_KEY": ANTHROPIC_KEY, "PIXABAY_API_KEY": PIXABAY_KEY,
+    expected = {"GEMINI_API_KEY": GEMINI_KEY, "PIXABAY_API_KEY": PIXABAY_KEY,
                 "YT_CLIENT_ID": YT_CLIENT_ID, "YT_CLIENT_SECRET": YT_CLIENT_SECRET,
                 "YT_REFRESH_TOKEN": YT_REFRESH_TOKEN}
     set_calls = world.calls_of("secret", "set")
@@ -483,7 +517,7 @@ def test_full_setup_then_idempotent_rerun(world: World, monkeypatch: pytest.Monk
     for call in set_calls:
         assert call["argv"] == ["secret", "set", call["argv"][2], "--repo", full, "--app", "actions"]
     assert world.state["secrets"][full] == expected
-    assert world.key_checks == [f"anthropic:{ANTHROPIC_KEY}", f"pixabay:{PIXABAY_KEY}"]
+    assert world.key_checks == [f"gemini:{GEMINI_KEY}", f"pixabay:{PIXABAY_KEY}"]
     for call in world.calls():
         joined = "\n".join(call["argv"])
         for value in (*PRIVATE_VALUES, YT_CLIENT_ID):
@@ -507,14 +541,17 @@ def test_full_setup_then_idempotent_rerun(world: World, monkeypatch: pytest.Monk
     assert world.opened_files[0].is_relative_to(world.project / "output" / f"deneme-{RUN_ID}")
 
     # The browser was sent to the right pages.
-    for url in (wiz.URL_ANTHROPIC_KEYS, wiz.URL_PIXABAY_REGISTER, wiz.URL_PIXABAY_API_DOCS):
+    for url in (wiz.URL_GEMINI_KEYS, wiz.URL_PIXABAY_REGISTER, wiz.URL_PIXABAY_API_DOCS):
         assert url in world.opened_urls
 
     # Summary: schedule in Turkey time, the private-lock and verification warnings.
     assert "09:07 Türkiye saati  (06:07 UTC)  Shorts" in out
     assert "22:07 Türkiye saati  (19:07 UTC)  uzun video" in out
     assert wiz.URL_YT_AUDIT in out and wiz.URL_YT_VERIFY in out
-    assert "reddedebilir" in out and "Claude kredisi" in out and "Disable workflow" in out
+    assert "reddedebilir" in out and "Disable workflow" in out
+    assert "aylık ücret 0" in out and "faturalandırma (billing) EKLEMEYİN" in out
+    assert "ürünlerini geliştirmek" in out  # the free tier's data use is mentioned
+    assert "Claude" not in out and "$" not in out  # no paid service is left in the texts
     assert "15 dakikadan uzun" in out
     assert "Pexels" in out
     assert_nothing_private(out + err)
@@ -546,7 +583,7 @@ def test_full_setup_then_idempotent_rerun(world: World, monkeypatch: pytest.Monk
     assert not world.calls_of("repo", "create")
     assert not world.calls_of("workflow", "run")
     assert inputs2.count(r"Repo adı") == 0
-    assert inputs2.count(r"Değiştirmek ister misiniz") == 2  # Anthropic and Pixabay
+    assert inputs2.count(r"Değiştirmek ister misiniz") == 2  # Gemini and Pixabay
     # The local change was put on top of the bot's commit: no force push, nothing lost.
     new_head = world.remote_head(full)
     assert new_head != bot_commit
@@ -637,6 +674,526 @@ def test_unrelated_existing_repo_is_replaced_only_after_typing_its_name(
     # The channel's video history that was on GitHub is kept.
     assert "old topic" in world.remote_file(full, "data/history.json")
     assert not world.calls_of("repo", "create")
+
+
+# --------------------------------------------------------------------------- updating an earlier setup
+def add_ytauto_files(path: Path, version: str) -> None:
+    """The files that mark a ytauto project, plus the shell launchers (mode 644, like a ZIP on Windows)."""
+    for rel, text in (("scripts/kurulum.py", f"# wizard {version}\n"),
+                      ("src/ytauto/__init__.py", f'__version__ = "{version}"\n'),
+                      ("kurulum.sh", f"#!/usr/bin/env bash\necho {version}\n"),
+                      ("KURULUM.command", f"#!/bin/bash\necho {version}\n")):
+        target = path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        target.chmod(0o644)
+
+
+def make_earlier_setup(world: World, full: str, *, config: str | None = None, niche: str | None = None,
+                       history_topic: str | None = None, pushed_at: str = "2026-12-01T10:00:00Z",
+                       source: Path | None = None, executable: bool = False) -> str:
+    """A repo like the one an earlier run of the wizard made from Windows (launchers 100644):
+    root commit "ytauto kurulumu", then optionally config.yaml edited on GitHub (``config``),
+    a niche change and a bot history commit. Returns its main commit."""
+    bare = world.bare(full)
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    work = world.tmp / f"earlier-{full.replace('/', '-')}"
+    if source is not None:
+        shutil.copytree(source, work, ignore=shutil.ignore_patterns(".git"))
+    else:
+        make_project(work)
+        add_ytauto_files(work, "1.0")
+    git("init", "-q", "-b", "main", str(work))
+    git("config", "core.fileMode", "false", cwd=work)
+    git("add", "-A", cwd=work)
+    if executable:
+        git("update-index", "--chmod=+x", "kurulum.sh", "KURULUM.command", cwd=work)
+    git("commit", "-q", "-m", "ytauto kurulumu", cwd=work)
+    if config is not None:
+        (work / "config.yaml").write_text(config, encoding="utf-8")
+        git("commit", "-q", "-am", "Update config.yaml", cwd=work)
+    if niche is not None:
+        assert world.wiz.set_niche(niche, work / "config.yaml")
+        git("commit", "-q", "-am", f"Kanal konusu: {niche}", cwd=work)
+    if history_topic is not None:
+        history = {"version": 1, "entries": [{"topic": history_topic, "format": "long"}]}
+        (work / "data" / "history.json").write_text(json.dumps(history) + "\n", encoding="utf-8")
+        git("commit", "-q", "-am", "Update video history [skip ci]", cwd=work)
+    git("push", "-q", str(bare), "main", cwd=work)
+    data = world.state
+    data["repos"][full] = {"permission": "ADMIN", "private": False, "description": REPO_DESCRIPTION,
+                           "pushedAt": pushed_at}
+    world.update_state(repos=data["repos"])
+    return world.remote_head(full)
+
+
+def new_version_config(original: str) -> str:
+    """config.yaml of a newer version: a new comment right above the niche, another audience."""
+    lines = original.splitlines(keepends=True)
+    index = next(i for i, line in enumerate(lines) if line.startswith("  niche:"))
+    lines.insert(index, "  # NEW: a comment the newer version added right above the niche.\n")
+    text = "".join(lines)
+    changed = re.sub(r'(?m)^  audience: .*$', '  audience: "everyone"', text, count=1)
+    assert changed != text
+    return changed
+
+
+def flat(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+
+    def walk(node: dict[str, Any], prefix: str) -> None:
+        for key, value in node.items():
+            if isinstance(value, dict) and value:
+                walk(value, f"{prefix}{key}.")
+            else:
+                out[f"{prefix}{key}"] = value
+
+    walk(yaml.safe_load(text), "")
+    return out
+
+
+def remote_mode(world: World, full: str, path: str) -> str:
+    return git("ls-tree", "main", "--", path, cwd=world.bare(full)).split()[0]
+
+
+@needs_posix
+def test_earlier_setup_is_found_and_updated_keeping_history_and_settings(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    """The user's case: the repo exists on GitHub, the new version runs from a fresh download."""
+    wiz = world.wiz
+    full = f"{LOGIN}/y"
+    original = (world.project / "config.yaml").read_text(encoding="utf-8")
+    before = make_earlier_setup(world, full, niche="ancient history mysteries", history_topic="bot topic")
+    new_config = new_version_config(original)
+    (world.project / "config.yaml").write_text(new_config, encoding="utf-8")
+    add_ytauto_files(world.project, "2.0")
+    assert not (world.project / ".git").exists()
+
+    inputs = Prompter([(r"Repo adı \[y\]", ""), (r"Güncellensin mi\? \(E/h\)", "")])
+    world.answer(monkeypatch, inputs)
+    wiz.ensure_git_repo(LOGIN)
+    assert wiz.setup_repo(LOGIN) == full
+    out, err = capfd.readouterr()
+    assert f"Daha önce kurduğunuz repo bulundu: {full}" in out
+    assert "daha önce bu sihirbazla kurulmuş" in out and "korunur" in out
+    assert inputs.count(r"adını aynen yazın") == 0 and "DİKKAT" not in out + err
+    assert not world.calls_of("repo", "create")
+
+    after = world.remote_head(full)
+    git("merge-base", "--is-ancestor", before, after, cwd=world.bare(full))  # no force push
+    assert world.remote_file(full, "src/ytauto/__init__.py") == '__version__ = "2.0"'
+    assert "bot topic" in world.remote_file(full, "data/history.json")  # the channel's history
+    remote_config = world.remote_file(full, "config.yaml") + "\n"
+    expected = flat(new_config)
+    expected["channel.niche"] = "ancient history mysteries"  # the user's setting from GitHub
+    assert flat(remote_config) == expected
+    assert "# NEW: a comment the newer version added" in remote_config
+    for launcher in ("kurulum.sh", "KURULUM.command"):
+        assert remote_mode(world, full, launcher) == "100755"
+    assert "GitHub'da yaptığınız değişiklikler" in out
+
+    # Running again from the same folder asks nothing and adds no commit.
+    world.answer(monkeypatch, Prompter([]))
+    wiz.ensure_git_repo(LOGIN)
+    assert wiz.setup_repo(LOGIN) == full
+    assert world.remote_head(full) == after
+
+
+def test_updated_config_text_carries_the_users_settings_into_the_new_version() -> None:
+    wiz = load_wizard()
+    original = (REPO_ROOT / "config.yaml").read_text(encoding="utf-8")
+    github = wiz._replace_niche(original, "space facts")
+    github = re.sub(r'(?m)^  privacy_status: .*$', '  privacy_status: "unlisted"', github, count=1)
+    # Far apart: a clean three-way merge keeps both sides, comments included.
+    new = original.replace("\nchannel:\n", "\n# A new top comment.\nchannel:\n", 1)
+    new = re.sub(r'(?m)^  style: .*$', '  style: "calm narrator"', new, count=1)
+    merged = wiz.updated_config_text(original, github, new)
+    assert merged is not None and "# A new top comment." in merged
+    values = flat(merged)
+    assert (values["channel.niche"], values["channel.privacy_status"], values["channel.style"]) == (
+        "space facts", "unlisted", "calm narrator")
+    # A comment added right above the niche blocks the merge; the niche is moved over by itself.
+    near = new_version_config(original)
+    moved = wiz.updated_config_text(original, wiz._replace_niche(original, "space facts"), near)
+    assert moved is not None and flat(moved) == {**flat(near), "channel.niche": "space facts"}
+    # Niche and another value changed on GitHub, a new comment right above the niche.
+    both = re.sub(r'(?m)^  privacy_status: .*$', '  privacy_status: "unlisted"', github, count=1)
+    combined = wiz.updated_config_text(original, both, near)
+    assert combined is not None and "# NEW: a comment" in combined
+    assert flat(combined) == {**flat(near), "channel.niche": "space facts", "channel.privacy_status": "unlisted"}
+    # Both sides changed the same value: no combination (the caller keeps GitHub's copy).
+    theirs = re.sub(r'(?m)^  audience: .*$', '  audience: "kids"', original, count=1)
+    assert wiz.updated_config_text(original, theirs, near) is None
+    # Only a comment changed on GitHub: the new version is used.
+    assert wiz.updated_config_text(original, original + "# my note\n", near) is not None
+
+
+@needs_posix
+def test_update_takes_the_new_config_when_it_was_not_changed_on_github(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    full = f"{LOGIN}/y"
+    original = (world.project / "config.yaml").read_text(encoding="utf-8")
+    make_earlier_setup(world, full, history_topic="bot topic")
+    new_config = new_version_config(original)
+    (world.project / "config.yaml").write_text(new_config, encoding="utf-8")
+    add_ytauto_files(world.project, "2.0")
+    world.answer(monkeypatch, Prompter([(r"Repo adı", ""), (r"Güncellensin mi", "e")]))
+    world.wiz.ensure_git_repo(LOGIN)
+    assert world.wiz.setup_repo(LOGIN) == full
+    assert world.remote_file(full, "config.yaml") + "\n" == new_config
+    assert "hiç değiştirilmemiş" in capfd.readouterr().out
+
+
+def test_config_template_is_a_byte_identical_copy_of_config_yaml() -> None:
+    """The wizard merges an update against the template, so it must be the shipped config.yaml."""
+    template = REPO_ROOT / "scripts" / "config.default.yaml"
+    assert template.read_bytes() == (REPO_ROOT / "config.yaml").read_bytes(), (
+        "scripts/config.default.yaml must be an exact copy of config.yaml: copy config.yaml over it")
+
+
+def download_version(world: World, monkeypatch: pytest.MonkeyPatch, name: str, config: str, version: str) -> Path:
+    """A fresh download of a version (no .git) with its config.yaml and the template copy of it."""
+    folder = world.tmp / f"download-{name}"
+    make_project(folder)
+    add_ytauto_files(folder, version)
+    for rel in ("config.yaml", "scripts/config.default.yaml"):
+        (folder / rel).write_text(config, encoding="utf-8")
+    monkeypatch.setattr(world.wiz, "ROOT", folder)
+    return folder
+
+
+def edit_config_on_github(world: World, full: str, niche: str) -> None:
+    """The user (or the niche step) changes the niche in config.yaml on GitHub."""
+    work = world.tmp / "github-edit"
+    git("clone", "-q", str(world.bare(full)), str(work))
+    assert world.wiz.set_niche(niche, work / "config.yaml")
+    git("commit", "-q", "-am", "Update config.yaml", cwd=work)
+    git("push", "-q", "origin", "main", cwd=work)
+
+
+@needs_posix
+@pytest.mark.parametrize("niche", [None, "ancient engineering"])
+def test_second_update_merges_against_the_installed_versions_config(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], niche: str | None) -> None:
+    """v1 (root commit, no template) -> v2 -> v3, which changes the Gemini model list. The new
+    list must arrive, with the user's niche (if they changed it after v2) still there."""
+    full = f"{LOGIN}/y"
+    v2 = (REPO_ROOT / "config.yaml").read_text(encoding="utf-8")
+    v1 = v2.replace("gemini-4-hydrogen", "gemini-3-old")
+    v3 = v2.replace('models: ["gemini-4-hydrogen", "gemini-3.8-flash"', 'models: ["gemini-5-helium", "gemini-4-hydrogen"')
+    assert v1 != v2 != v3
+    old = world.tmp / "v1"
+    make_project(old)
+    (old / "config.yaml").write_text(v1, encoding="utf-8")
+    add_ytauto_files(old, "1.0")
+    make_earlier_setup(world, full, source=old)
+
+    for name, config, version in (("v2", v2, "2.0"), ("v3", v3, "3.0")):
+        download_version(world, monkeypatch, name, config, version)
+        world.answer(monkeypatch, Prompter([(r"Repo adı", ""), (r"Güncellensin mi", "")]))
+        world.wiz.ensure_git_repo(LOGIN)
+        assert world.wiz.setup_repo(LOGIN) == full
+        assert world.remote_file(full, "src/ytauto/__init__.py") == f'__version__ = "{version}"'
+        if name == "v2":
+            assert world.remote_file(full, "config.yaml") + "\n" == v2
+            if niche is not None:
+                edit_config_on_github(world, full, niche)
+            capfd.readouterr()
+
+    out, err = capfd.readouterr()
+    remote = world.remote_file(full, "config.yaml") + "\n"
+    assert 'models: ["gemini-5-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]' in remote
+    assert "GitHub'da değiştirilmiş" not in out + err
+    if niche is None:
+        assert remote == v3
+        assert "hiç değiştirilmemiş" in out
+    else:
+        assert flat(remote)["channel.niche"] == niche
+        assert flat(remote) == {**flat(v3), "channel.niche": niche}
+
+
+@needs_posix
+@pytest.mark.parametrize("failure", [False, True])
+def test_update_keeps_githubs_config_when_the_changes_cannot_be_combined(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], failure: bool) -> None:
+    wiz = world.wiz
+    full = f"{LOGIN}/y"
+    original = (world.project / "config.yaml").read_text(encoding="utf-8")
+    github_config = re.sub(r'(?m)^  audience: .*$', '  audience: "kids"', original, count=1)
+    make_earlier_setup(world, full, config=github_config)
+    (world.project / "config.yaml").write_text(new_version_config(original), encoding="utf-8")  # "everyone"
+    add_ytauto_files(world.project, "2.0")
+    if failure:
+        def broken(*args: Any) -> str:
+            raise RuntimeError("comparison failed")
+
+        monkeypatch.setattr(wiz, "updated_config_text", broken)
+    world.answer(monkeypatch, Prompter([(r"Repo adı", ""), (r"Güncellensin mi", "")]))
+    wiz.ensure_git_repo(LOGIN)
+    assert wiz.setup_repo(LOGIN) == full
+    assert world.remote_file(full, "config.yaml") + "\n" == github_config
+    assert world.remote_file(full, "src/ytauto/__init__.py") == '__version__ = "2.0"'
+    out, err = capfd.readouterr()
+    assert ("karşılaştırılamadı" if failure else "olduğu gibi") in out + err
+
+
+@needs_posix
+def test_declined_update_leaves_the_repo_alone(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    full = f"{LOGIN}/y"
+    before = make_earlier_setup(world, full)
+    add_ytauto_files(world.project, "2.0")
+    inputs = Prompter([(r"Repo adı", ["", "yeni"]), (r"Güncellensin mi", "h"), (r"Public olsun mu", "")])
+    world.answer(monkeypatch, inputs)
+    world.wiz.ensure_git_repo(LOGIN)
+    assert world.wiz.setup_repo(LOGIN) == f"{LOGIN}/yeni"
+    assert world.remote_head(full) == before
+    # The second question no longer suggests the repo the user did not want updated.
+    assert [p for p in inputs.asked if "Repo adı" in p] == ["  Repo adı [y]: ", "  Repo adı [youtube-otomasyon]: "]
+    assert git("config", "--get", "remote.origin.url", cwd=world.project) == f"https://github.com/{LOGIN}/yeni.git"
+
+
+@needs_posix
+def test_update_with_the_same_content_pushes_nothing(world: World, monkeypatch: pytest.MonkeyPatch,
+                                                     capfd: pytest.CaptureFixture[str]) -> None:
+    full = f"{LOGIN}/y"
+    add_ytauto_files(world.project, "2.0")
+    for name in ("kurulum.sh", "KURULUM.command"):
+        (world.project / name).chmod(0o755)
+    # Same files, but GitHub has its own history (another computer made it), launchers 100755.
+    work = world.tmp / "same-source"
+    shutil.copytree(world.project, work)
+    before = make_earlier_setup(world, full, source=work, executable=True)
+    world.answer(monkeypatch, Prompter([(r"Repo adı", ""), (r"Güncellensin mi", "")]))
+    world.wiz.ensure_git_repo(LOGIN)
+    assert world.wiz.setup_repo(LOGIN) == full
+    assert world.remote_head(full) == before
+    assert git("rev-parse", "HEAD", cwd=world.project) == before
+    assert "zaten bu sürümde" in capfd.readouterr().out
+
+
+@needs_posix
+def test_unrelated_repo_is_not_mistaken_for_an_earlier_setup(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a repo with the wizard's files on main gets the friendly update question."""
+    full = f"{LOGIN}/dolu"
+    before = make_unrelated_remote(world, full, with_history=False)
+    data = world.state
+    data["repos"][full]["description"] = REPO_DESCRIPTION  # even with the wizard's description
+    world.update_state(repos=data["repos"])
+    inputs = Prompter([(r"Repo adı", ["", "yeni"]), (r"adını aynen yazın", ""), (r"Public olsun mu", "")])
+    world.answer(monkeypatch, inputs)
+    assert world.wiz.setup_repo(LOGIN) == f"{LOGIN}/yeni"
+    assert inputs.count(r"Güncellensin mi") == 0 and inputs.count(r"adını aynen yazın") == 1
+    assert inputs.asked[0] == "  Repo adı [dolu]: "  # suggested because of its description
+    assert world.remote_head(full) == before
+
+
+def test_earlier_setups_lists_the_wizards_repos_newest_first(world: World) -> None:
+    data = world.state
+    for name, description, pushed, extra in (
+            ("old", REPO_DESCRIPTION, "2026-10-01T08:00:00Z", {}),
+            ("newest", REPO_DESCRIPTION, "2026-12-14T08:00:00Z", {}),
+            ("renamed-desc", "Benim kanalım (ytauto)", "2026-11-01T08:00:00Z", {}),
+            ("other", "Something else", "2026-12-15T08:00:00Z", {}),
+            ("forked", REPO_DESCRIPTION, "2026-12-15T09:00:00Z", {"isFork": True}),
+            ("archived", REPO_DESCRIPTION, "2026-12-15T09:00:00Z", {"isArchived": True}),
+            ("never-pushed", REPO_DESCRIPTION, None, {})):
+        data["repos"][f"{LOGIN}/{name}"] = {"permission": "ADMIN", "description": description,
+                                            "pushedAt": pushed, **extra}
+    data["repos"]["someone/else"] = {"permission": "READ", "description": REPO_DESCRIPTION}
+    world.update_state(repos=data["repos"])
+    assert world.wiz.earlier_setups(LOGIN) == ["newest", "renamed-desc", "old", "never-pushed"]
+    (call,) = world.calls_of("repo", "list")
+    assert call["argv"] == ["repo", "list", LOGIN, "--json", "name,description,isFork,isArchived,pushedAt",
+                            "--limit", "200"]
+    # A failing or odd gh answer just means no suggestion.
+    world.update_state(login="nobody")
+    world.state_path.write_text("{}", encoding="utf-8")
+    assert world.wiz.earlier_setups(LOGIN) == []
+
+
+@needs_posix
+def test_several_earlier_setups_are_listed_and_the_newest_is_suggested(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    make_earlier_setup(world, f"{LOGIN}/eski", pushed_at="2026-09-01T10:00:00Z")
+    make_earlier_setup(world, f"{LOGIN}/kanal", pushed_at="2026-12-10T10:00:00Z")
+    add_ytauto_files(world.project, "2.0")
+    inputs = Prompter([(r"Repo adı \[kanal\]", ""), (r"Güncellensin mi", "")])
+    world.answer(monkeypatch, inputs)
+    world.wiz.ensure_git_repo(LOGIN)
+    assert world.wiz.setup_repo(LOGIN) == f"{LOGIN}/kanal"
+    out = capfd.readouterr().out
+    assert f"  - {LOGIN}/kanal\n" in out and f"  - {LOGIN}/eski\n" in out
+    assert out.index(f"{LOGIN}/kanal") < out.index(f"{LOGIN}/eski")
+
+
+RERUN_INPUTS: list[tuple[str, Answer | list[Answer]]] = [
+    (r"Bu GitHub hesabı kullanılsın mı", ""),
+    (r"Repo adı \[y\]", ""),
+    (r"Güncellensin mi", ""),
+    (r"Değiştirmek ister misiniz", ""),
+    (r"Elinizde eski bir Pexels", ""),
+    (r"Yenilemek ister misiniz", ""),
+    (r"Yeni kanal konusu", ""),
+]
+OLD_SECRETS = {"ANTHROPIC_API_KEY": ANTHROPIC_KEY, "PIXABAY_API_KEY": PIXABAY_KEY, "YT_CLIENT_ID": YT_CLIENT_ID,
+               "YT_CLIENT_SECRET": YT_CLIENT_SECRET, "YT_REFRESH_TOKEN": YT_REFRESH_TOKEN}
+
+
+@needs_posix
+def test_rerun_of_the_new_wizard_on_the_users_existing_installation(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    """End to end: existing repo and secrets (with the old, paid Claude key); the Gemini key is
+    new, and the Claude key is deleted (the default answer)."""
+    wiz = world.wiz
+    full = f"{LOGIN}/y"
+    make_earlier_setup(world, full)
+    add_ytauto_files(world.project, "2.0")
+    world.update_state(secrets={full: dict(OLD_SECRETS)})
+    inputs = Prompter([*RERUN_INPUTS, (r"Ücretli Claude anahtarı GitHub'dan silinsin mi\? \(E/h\)", "")])
+    world.answer(monkeypatch, inputs, Prompter([(r"Gemini API anahtarı", GEMINI_KEY)]))
+    assert wiz.main(["--no-venv", "--skip-test"]) == 0
+    out, err = capfd.readouterr()
+    assert [c["argv"][2] for c in world.calls_of("secret", "set")] == ["GEMINI_API_KEY"]
+    assert [c["argv"] for c in world.calls_of("secret", "delete")] == [
+        ["secret", "delete", "ANTHROPIC_API_KEY", "--repo", full, "--app", "actions"]]
+    expected = {k: v for k, v in OLD_SECRETS.items() if k != "ANTHROPIC_API_KEY"}
+    assert world.state["secrets"][full] == {**expected, "GEMINI_API_KEY": GEMINI_KEY}
+    assert inputs.count(r"Değiştirmek ister misiniz") == 1  # Pixabay only
+    assert inputs.count(r"Claude anahtarı GitHub'dan silinsin mi") == 1
+    assert world.remote_file(full, "src/ytauto/__init__.py") == '__version__ = "2.0"'
+    assert "ANTHROPIC_API_KEY GitHub'dan silindi" in out
+    assert "MALİYET: Bu kurulumla aylık ücret 0" in out and "ÜCRETLİ" not in out.split("MALİYET")[1]
+    assert_nothing_private(out + err)
+    # A second run: nothing left to delete, nothing asked about Claude.
+    inputs = Prompter([(p, a) for p, a in RERUN_INPUTS if "Repo adı" not in p and "Güncellensin" not in p])
+    world.answer(monkeypatch, inputs, Prompter([]))
+    assert wiz.main(["--no-venv", "--skip-test"]) == 0
+    assert inputs.count("Claude") == 0 and len(world.calls_of("secret", "delete")) == 1
+
+
+@needs_posix
+@pytest.mark.parametrize("claude_listed", [False, True])
+def test_kept_claude_key_is_explained_and_the_cost_line_is_honest(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], claude_listed: bool) -> None:
+    """The user keeps the old Claude key. It costs nothing unless config.yaml lists "anthropic"."""
+    wiz = world.wiz
+    full = f"{LOGIN}/y"
+    if claude_listed:  # the user opted into the paid fallback in config.yaml
+        config = world.project / "config.yaml"
+        text = config.read_text(encoding="utf-8")
+        config.write_text(text.replace('providers: ["gemini"]', 'providers: ["gemini", "anthropic"]'), encoding="utf-8")
+        assert wiz.claude_listed_in_config()
+    add_ytauto_files(world.project, "1.0")
+    make_earlier_setup(world, full, source=world.project)
+    add_ytauto_files(world.project, "2.0")
+    world.update_state(secrets={full: {**OLD_SECRETS, "GEMINI_API_KEY": GEMINI_KEY}})
+    inputs = Prompter([*RERUN_INPUTS, (r"Ücretli Claude anahtarı GitHub'dan silinsin mi", "h")])
+    world.answer(monkeypatch, inputs, Prompter([]))
+    assert wiz.main(["--no-venv", "--skip-test"]) == 0
+    out, err = capfd.readouterr()
+    assert not world.calls_of("secret", "delete")
+    assert "ANTHROPIC_API_KEY" in world.state["secrets"][full]
+    cost = out.split("MALİYET")[1]
+    if claude_listed:
+        assert "aylık ücret 0" not in out
+        assert cost.startswith(": Ücret çıkabilir") and "ÜCRETLİDİR" in cost
+    else:
+        assert cost.startswith(": Bu kurulumla aylık ücret 0")
+        assert "duruyor ama kullanılmıyor" in cost and "ÜCRETLİ" not in cost
+    assert_nothing_private(out + err)
+
+
+@needs_posix
+def test_failed_claude_key_deletion_explains_how_to_delete_it(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    full = f"{LOGIN}/y"
+    world.update_state(secrets={full: {"PIXABAY_API_KEY": PIXABAY_KEY}})  # already gone on GitHub
+    world.answer(monkeypatch, Prompter([(r"Claude anahtarı GitHub'dan silinsin mi", "")]))
+    have = {"GEMINI_API_KEY", "ANTHROPIC_API_KEY"}
+    world.wiz.claude_key_step(full, have)
+    out, err = capfd.readouterr()
+    assert "ANTHROPIC_API_KEY silinemedi" in err
+    assert f"https://github.com/{full}/settings/secrets/actions" in out
+    assert "ANTHROPIC_API_KEY" in have
+
+
+@needs_posix
+def test_test_run_written_by_paid_claude_is_not_reported_as_success(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    full = f"{LOGIN}/kanal"
+    run = world.state["run"]
+    world.update_state(run={**run, "paid": True})
+    world.answer(monkeypatch, Prompter([(r"Deneme videosu üretilsin mi", "")]))
+    assert world.wiz.test_run(full) == "failed"
+    out, err = capfd.readouterr()
+    assert "senaryosunu Gemini değil, ÜCRETLİ Claude yazdı" in err
+    assert "Deneme çalıştırması başarılı" not in out + err
+    world.update_state(run={**run, "id": RUN_ID + 1, "paid": False})
+    world.answer(monkeypatch, Prompter([(r"Deneme videosu üretilsin mi", "")]))
+    assert world.wiz.test_run(full) == "passed"
+    assert "Deneme çalıştırması başarılı" in capfd.readouterr().out
+
+
+def test_paid_script_used_reads_result_json_and_run_log(tmp_path: Path) -> None:
+    wiz = load_wizard()
+    assert not wiz.paid_script_used(tmp_path / "missing")
+    run_dir = tmp_path / "ytauto-1-1" / "20261214-120000-short"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps({"script_paid": False}), encoding="utf-8")
+    (run_dir / "run.log").write_text("INFO ytauto.llm: Script ready (Gemini, gemini-4-hydrogen): ...", encoding="utf-8")
+    assert not wiz.paid_script_used(tmp_path)
+    # A failed run has no result.json, but its run.log tells.
+    (run_dir / "result.json").unlink()
+    (run_dir / "run.log").write_text("INFO ytauto.llm: Script ready (Claude, claude-opus-5-5): ...", encoding="utf-8")
+    assert wiz.paid_script_used(tmp_path)
+
+
+# --------------------------------------------------------------------------- launchers stay executable
+def _repo_with_launchers(tmp_path: Path) -> Path:
+    project = tmp_path / "proj"
+    project.mkdir()
+    git("init", "-q", "-b", "main", str(project))
+    for key, value in (("core.fileMode", "false"), ("user.name", "Test"), ("user.email", "test@example.com"),
+                       ("commit.gpgsign", "false")):
+        git("config", key, value, cwd=project)
+    add_ytauto_files(project, "1.0")
+    (project / "README.md").write_text("# ytauto\n", encoding="utf-8")
+    return project
+
+
+def _modes(project: Path) -> dict[str, str]:
+    lines = git("ls-files", "-s", "--", "kurulum.sh", "KURULUM.command", cwd=project).splitlines()
+    return {line.split("\t")[1]: line.split()[0] for line in lines}
+
+
+def test_commit_all_tracks_the_launchers_as_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Like a commit made on Windows (core.fileMode=false, files 644): still 100755."""
+    wiz = load_wizard()
+    project = _repo_with_launchers(tmp_path)
+    monkeypatch.setattr(wiz, "ROOT", project)
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    assert wiz.commit_all("ytauto kurulumu") is True
+    assert _modes(project) == {"KURULUM.command": "100755", "kurulum.sh": "100755"}
+    assert git("ls-tree", "HEAD", "kurulum.sh", cwd=project).startswith("100755")
+    assert wiz.commit_all("again") is False  # nothing new: no empty commit
+    assert git("status", "--porcelain", cwd=project) == ""
+
+
+def test_commit_all_fixes_launchers_committed_without_the_exec_bit(tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's repo: an earlier wizard run on Windows committed them as 100644."""
+    wiz = load_wizard()
+    project = _repo_with_launchers(tmp_path)
+    git("add", "-A", cwd=project)
+    git("commit", "-q", "-m", "ytauto kurulumu", cwd=project)
+    assert set(_modes(project).values()) == {"100644"}
+    monkeypatch.setattr(wiz, "ROOT", project)
+    assert wiz.commit_all("launchers executable") is True
+    assert git("diff", "--name-only", "HEAD~1", "HEAD", cwd=project).splitlines() == ["KURULUM.command", "kurulum.sh"]
+    assert set(_modes(project).values()) == {"100755"}
+    assert wiz.commit_all("again") is False
 
 
 # --------------------------------------------------------------------------- Google client JSON
@@ -811,13 +1368,327 @@ def test_parse_github_repo_and_safe_url() -> None:
     assert wiz.safe_url("https://user:ghp_secret@github.com/me/kanal.git") == "https://github.com/me/kanal.git"
 
 
-def test_ask_secret_masks_and_strips(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+# --------------------------------------------------------------------------- pasting keys
+class FakeConsole:
+    """The msvcrt functions of a Windows console: scripted key presses, recorded output."""
+
+    def __init__(self, keys: str | Sequence[str], pending: str = "") -> None:
+        self.keys = list(keys)
+        self.pending = list(pending)  # what is still waiting after Enter (kbhit)
+        self.out: list[str] = []
+
+    def getwch(self) -> str:
+        if self.keys:
+            return self.keys.pop(0)
+        if self.pending:
+            return self.pending.pop(0)
+        raise AssertionError("read past the scripted keys")
+
+    def putwch(self, ch: str) -> None:
+        assert len(ch) == 1
+        self.out.append(ch)
+
+    def kbhit(self) -> bool:
+        return not self.keys and bool(self.pending)
+
+    def console(self, wiz: ModuleType) -> Any:
+        return wiz.WinConsole(self.getwch, self.putwch, self.kbhit)
+
+    @property
+    def shown(self) -> str:
+        return "".join(self.out)
+
+
+def read_masked(keys: str | Sequence[str], clipboard: str | None = None, pending: str = "") -> tuple[str, str]:
     wiz = load_wizard()
-    monkeypatch.setattr(wiz.getpass, "getpass", lambda prompt: f'  "{ANTHROPIC_KEY}"  ')
-    assert wiz.ask_secret("Anthropic API anahtarı") == ANTHROPIC_KEY
-    wiz.info(f"echo {ANTHROPIC_KEY}")
+    console = FakeConsole(keys, pending)
+    value = wiz.read_masked_windows("  Anahtar: ", console.console(wiz), lambda: clipboard)
+    assert not console.keys and not console.pending
+    return value, console.shown
+
+
+def test_windows_reader_echoes_a_star_per_character() -> None:
+    value, shown = read_masked("abc\r")
+    assert value == "abc"
+    assert shown == "  Anahtar: ***\r\n"
+
+
+def test_windows_reader_ctrl_v_reads_the_clipboard() -> None:
+    """The user's bug: in the classic console Ctrl+V arrives as "\x16", not as the text."""
+    value, shown = read_masked(["\x16", "\r"], clipboard=f"  {GEMINI_KEY}\r\n")
+    assert value == GEMINI_KEY
+    assert shown == "  Anahtar: " + "*" * len(GEMINI_KEY) + "\r\n"
+    assert GEMINI_KEY not in shown
+    value, shown = read_masked(["\x16", "\r"], clipboard=None)  # unreadable clipboard: nothing added
+    assert value == "" and shown == "  Anahtar: \r\n"
+
+
+def test_windows_reader_editing_keys() -> None:
+    assert read_masked("ab\x08c\r") == ("ac", "  Anahtar: **\b \b*\r\n")
+    assert read_masked("\x08x\r")[0] == "x"  # Backspace on empty input does nothing
+    assert read_masked("abc\x1bxy\r") == ("xy", "  Anahtar: ***" + "\b \b" * 3 + "**\r\n")  # Esc clears
+    # Arrow / function keys come as a prefix plus a key code: both are swallowed.
+    assert read_masked(["a", "\xe0", "K", "\x00", ";", "b", "\r"])[0] == "ab"
+    # Other control characters (Tab, Ctrl+A, Ctrl+Z, invisible marks) are ignored.
+    assert read_masked("a\tb\x01\x1a\u200bc\n") == ("abc", "  Anahtar: ***\r\n")
+
+
+def test_windows_reader_ctrl_c_and_leftover_line_break() -> None:
+    wiz = load_wizard()
+    with pytest.raises(KeyboardInterrupt):
+        wiz.read_masked_windows("x: ", FakeConsole("ab\x03").console(wiz), lambda: None)
+    # A pasted "key\r\n": the "\n" still waiting must not answer the next question.
+    value, _ = read_masked("key\r", pending="\n")
+    assert value == "key"
+
+
+@pytest.mark.parametrize(("text", "kind", "expected"), [
+    (f'  "{GEMINI_KEY}"  \r\n', "gemini", GEMINI_KEY),
+    (f"API key: {GEMINI_KEY} (copy)", "gemini", GEMINI_KEY),
+    (f"GEMINI_API_KEY={GEMINI_KEY}", "gemini", GEMINI_KEY),
+    (f"{GEMINI_KEY[:10]}\n{GEMINI_KEY[10:]}", "gemini", GEMINI_KEY),  # split over two lines
+    (f"{GEMINI_KEY}Kopyala", "gemini", GEMINI_KEY),  # glued to the next word
+    ("Key: AQ.Ab8RN6Kxyz_-0123456789abcdefgh", "gemini", "AQ.Ab8RN6Kxyz_-0123456789abcdefgh"),
+    ("\u200bnewformat-0123456789abcdefghij\x16", "gemini", "newformat-0123456789abcdefghij"),  # other shapes kept
+    ("\x16", "gemini", ""),
+    (f"key (required) {PIXABAY_KEY} Your API key", "pixabay", PIXABAY_KEY),
+    (f"Authorization: {PEXELS_KEY}", "pexels", PEXELS_KEY),
+    ("\u2018 abc def \u2019", "pexels", "abcdef"),  # curly quotes
+])
+def test_clean_secret(text: str, kind: str, expected: str) -> None:
+    assert load_wizard().clean_secret(text, kind) == expected
+
+
+def test_find_key_never_takes_a_key_of_another_kind() -> None:
+    wiz = load_wizard()
+    plain_gemini = "AIzaSyB3xQ9rT7uVw2YzA1bC4dE5fG6hI7jK8lM"  # no '-' or '_': matches the Pexels shape
+    assert wiz.SECRET_RULES["pexels"].token.fullmatch(plain_gemini)
+    for text in (plain_gemini, GEMINI_KEY, f"key={plain_gemini}", f"{plain_gemini[:15]}\n{plain_gemini[15:]}",
+                 PIXABAY_KEY, f"key (required) {PIXABAY_KEY}"):
+        assert wiz.find_key(text, "pexels") is None, text
+    assert wiz.find_key(plain_gemini, "pixabay") is None
+    assert wiz.find_key(f"{plain_gemini}\n{PEXELS_KEY}", "pexels") == PEXELS_KEY
+    assert wiz.find_key(plain_gemini, "gemini") == plain_gemini
+    # Random Google-shaped keys: never taken as a Pexels or Pixabay key.
+    import random
+    rng = random.Random(7)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    for _ in range(3000):
+        key = "AIza" + "".join(rng.choice(alphabet) for _ in range(35))
+        assert wiz.find_key(key, "pexels") is None and wiz.find_key(key, "pixabay") is None, key
+
+
+@needs_posix
+def test_gemini_key_in_the_clipboard_is_never_offered_or_sent_as_a_pexels_key(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    import requests
+    world.clipboard = "AIzaSyB3xQ9rT7uVw2YzA1bC4dE5fG6hI7jK8lM"  # still there from step 4
+    sent: list[Any] = []
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: sent.append((args, kwargs)))
+    inputs = Prompter([(r"Elinizde eski bir Pexels", "e")])
+    world.answer(monkeypatch, inputs, Prompter([(r"Pexels API anahtarı", "")]))  # Enter = give up
+    world.wiz.pexels_step(f"{LOGIN}/kanal", {"PIXABAY_API_KEY"})
+    out, err = capfd.readouterr()
+    assert sent == [] and inputs.count("Panodaki") == 0
+    assert "Pexels atlandı" in out and "AIza" not in out + err
+
+
+@needs_posix
+def test_a_pexels_shaped_clipboard_is_offered_with_no_as_the_default(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.clipboard = "some text a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8 more text"
+    checked: list[str] = []
+    monkeypatch.setattr(world.wiz, "validate_pexels_key", lambda key: checked.append(key) or world.wiz.KeyCheck("ok"))
+    inputs = Prompter([(r"Elinizde eski bir Pexels", "e"), (r"Panodaki bu anahtar kullanılsın mı\? \(e/H\)", "")])
+    world.answer(monkeypatch, inputs, Prompter([(r"Pexels API anahtarı", "")]))
+    world.wiz.pexels_step(f"{LOGIN}/kanal", {"PIXABAY_API_KEY"})
+    assert inputs.count("Panodaki") == 1 and checked == []  # Enter means no: nothing is sent
+    assert not world.calls_of("secret", "set")
+
+
+@needs_posix
+def test_a_gemini_key_typed_at_the_pexels_prompt_is_refused(
+        world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    checked: list[str] = []
+    monkeypatch.setattr(world.wiz, "validate_pexels_key", lambda key: checked.append(key) or world.wiz.KeyCheck("ok"))
+    world.answer(monkeypatch, Prompter([(r"Elinizde eski bir Pexels", "e")]),
+                 Prompter([(r"Pexels API anahtarı", [GEMINI_KEY, PEXELS_KEY])]))
+    world.wiz.pexels_step(f"{LOGIN}/kanal", {"PIXABAY_API_KEY"})
+    out, err = capfd.readouterr()
+    assert checked == [PEXELS_KEY]  # the Gemini key was never sent to Pexels
+    assert "başka bir hizmetin anahtarı" in err
+    assert world.state["secrets"][f"{LOGIN}/kanal"] == {"PEXELS_API_KEY": PEXELS_KEY}
+
+
+def test_mask_preview_shows_at_most_eight_characters() -> None:
+    wiz = load_wizard()
+    assert wiz.mask_preview(GEMINI_KEY) == f"{GEMINI_KEY[:4]}...{GEMINI_KEY[-4:]}"
+    assert wiz.mask_preview("abcdefgh") == "ab...gh"
+    assert wiz.mask_preview("abc") == "***"
+
+
+def _posix_secret_input(monkeypatch: pytest.MonkeyPatch, wiz: ModuleType, answers: Sequence[str],
+                        clipboard: str | None = None) -> Prompter:
+    secrets = Prompter([(r".", list(answers))])
+    monkeypatch.setattr(wiz, "_is_windows", lambda: False)
+    monkeypatch.setattr(wiz.getpass, "getpass", secrets)
+    monkeypatch.setattr(wiz, "read_clipboard", lambda: clipboard)
+    return secrets
+
+
+def test_ask_secret_cleans_masks_and_reports(monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    wiz = load_wizard()
+    _posix_secret_input(monkeypatch, wiz, [f'  "{GEMINI_KEY}"  '])
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    wiz.info(f"echo {GEMINI_KEY}")
     out = capsys.readouterr().out
-    assert ANTHROPIC_KEY not in out and "echo ***" in out
+    assert GEMINI_KEY not in out and "echo ***" in out
+    assert f"Alındı: AIza...{GEMINI_KEY[-4:]} (39 karakter)" in out
+    assert "panodan ben alırım" in out
+
+
+def test_ask_secret_takes_the_key_from_the_clipboard_on_enter(monkeypatch: pytest.MonkeyPatch,
+                                                              capsys: pytest.CaptureFixture[str]) -> None:
+    wiz = load_wizard()
+    _posix_secret_input(monkeypatch, wiz, [""], clipboard=f"Your API key\n{GEMINI_KEY}\n")
+    monkeypatch.setattr("builtins.input", Prompter([(r"Panodaki bu anahtar kullanılsın mı\? \(E/h\)", "")]))
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    out = capsys.readouterr().out
+    assert GEMINI_KEY not in out and f"AIza...{GEMINI_KEY[-4:]}" in out
+
+    # Declined, or nothing usable in the clipboard: "" (the caller decides what that means).
+    monkeypatch.setattr("builtins.input", Prompter([(r"Panodaki bu anahtar kullanılsın mı", "h")]))
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == ""
+    _posix_secret_input(monkeypatch, wiz, [""], clipboard="just some copied text, not a key")
+    monkeypatch.setattr("builtins.input", Prompter([]))  # no question about it
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == ""
+    assert "copied text" not in capsys.readouterr().out
+    # A Pixabay prompt does not offer a Gemini key that happens to be in the clipboard.
+    _posix_secret_input(monkeypatch, wiz, [""], clipboard=GEMINI_KEY)
+    assert wiz.ask_secret("Pixabay API anahtarı", "pixabay") == ""
+
+
+def test_ask_secret_rejects_a_failed_paste_and_asks_again(monkeypatch: pytest.MonkeyPatch,
+                                                          capfd: pytest.CaptureFixture[str]) -> None:
+    wiz = load_wizard()
+    secrets = _posix_secret_input(monkeypatch, wiz, ["\x16v", "AIzaSyShort", GEMINI_KEY])
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    assert len(secrets.asked) == 3
+    out, err = capfd.readouterr()
+    assert "Yalnızca 1 karakter alındı" in err and "Yalnızca 11 karakter alındı" in err
+    assert "yalnızca Enter'a basın" in out
+    assert "AIzaSyShort" not in out + err
+
+
+def test_ask_secret_passes_echo_char_only_when_getpass_has_it(monkeypatch: pytest.MonkeyPatch,
+                                                              capsys: pytest.CaptureFixture[str]) -> None:
+    wiz = load_wizard()
+    monkeypatch.setattr(wiz, "_is_windows", lambda: False)
+    calls: list[dict[str, Any]] = []
+
+    def old_getpass(prompt: str = "Password: ", stream: Any = None) -> str:  # Python <= 3.13
+        calls.append({})
+        return GEMINI_KEY
+
+    def new_getpass(prompt: str = "Password: ", stream: Any = None, *, echo_char: str | None = None) -> str:
+        calls.append({"echo_char": echo_char})
+        return GEMINI_KEY
+
+    monkeypatch.setattr(wiz.getpass, "getpass", old_getpass)
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    assert "hiç görünmez" in capsys.readouterr().out
+    monkeypatch.setattr(wiz.getpass, "getpass", new_getpass)
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    assert "'*' olarak görünür" in capsys.readouterr().out
+    assert calls == [{}, {"echo_char": "*"}]
+
+
+def test_ask_secret_on_windows_uses_the_masked_reader(monkeypatch: pytest.MonkeyPatch,
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    wiz = load_wizard()
+    console = FakeConsole(["\x16", "\r"])
+    monkeypatch.setattr(wiz.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(wiz, "_is_windows", lambda: True)
+    monkeypatch.setattr(wiz, "_windows_console", lambda: console.console(wiz))
+    monkeypatch.setattr(wiz, "read_clipboard", lambda: GEMINI_KEY + "\r\n")
+    monkeypatch.setattr(wiz.getpass, "getpass", Prompter([]))  # getpass must not be used
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+    assert console.shown == "  Gemini API anahtarı: " + "*" * 39 + "\r\n"
+    out = capsys.readouterr().out
+    assert "Ctrl+V veya farenin sağ tuşu" in out and "'*' olarak görünür" in out and GEMINI_KEY not in out
+
+    # stdin is not a console (redirected): a plain line is read instead.
+    monkeypatch.setattr(wiz, "_windows_console", lambda: None)
+    monkeypatch.setattr("builtins.input", Prompter([(r"Gemini API anahtarı", GEMINI_KEY)]))
+    assert wiz.ask_secret("Gemini API anahtarı", "gemini") == GEMINI_KEY
+
+
+class FakeRun:
+    """subprocess.run for the clipboard tools: answers per program, records the calls."""
+
+    def __init__(self, answers: dict[str, Any]) -> None:
+        self.answers = answers
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> Any:
+        self.calls.append((cmd, kwargs))
+        answer = self.answers[cmd[0]]
+        if isinstance(answer, BaseException):
+            raise answer
+        code, out = answer
+        return subprocess.CompletedProcess(cmd, code, out, b"")
+
+
+def _clipboard_tools(monkeypatch: pytest.MonkeyPatch, wiz: ModuleType, answers: dict[str, Any]) -> FakeRun:
+    fake = FakeRun(answers)
+    monkeypatch.setattr(wiz.subprocess, "run", fake)
+    monkeypatch.setattr(wiz.shutil, "which", lambda name: f"/usr/bin/{name}" if name in answers else None)
+    return fake
+
+
+def test_read_clipboard_on_linux_tries_the_tools_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    wiz = load_wizard()
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    fake = _clipboard_tools(monkeypatch, wiz, {"wl-paste": (1, b""), "xclip": (0, GEMINI_KEY.encode()),
+                                               "xsel": (0, b"never asked")})
+    assert wiz.read_clipboard("Linux") == GEMINI_KEY
+    assert [c[0] for c in fake.calls] == [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"]]
+    assert all(c[1]["timeout"] and c[1]["stdin"] == subprocess.DEVNULL for c in fake.calls)
+
+    monkeypatch.delenv("WAYLAND_DISPLAY")
+    fake = _clipboard_tools(monkeypatch, wiz, {"xsel": (0, b"from xsel")})  # xclip is not installed
+    assert wiz.read_clipboard("Linux") == "from xsel"
+    assert [c[0][0] for c in fake.calls] == ["xsel"]
+
+    _clipboard_tools(monkeypatch, wiz, {"xclip": subprocess.TimeoutExpired("xclip", 8), "xsel": OSError("x")})
+    assert wiz.read_clipboard("Linux") is None
+    _clipboard_tools(monkeypatch, wiz, {})
+    assert wiz.read_clipboard("Linux") is None
+
+
+def test_read_clipboard_on_macos_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    wiz = load_wizard()
+    fake = _clipboard_tools(monkeypatch, wiz, {"pbpaste": (0, b"mac text")})
+    assert wiz.read_clipboard("Darwin") == "mac text"
+    assert fake.calls[0][0] == ["pbpaste"]
+
+    # Windows: the Windows API first; PowerShell (no window, with a time limit) if that fails.
+    monkeypatch.setattr(wiz, "_clipboard_win32", lambda: None)
+    fake = _clipboard_tools(monkeypatch, wiz, {"powershell": (0, "\ufeffwin text\r\n".encode())})
+    assert wiz.read_clipboard("Windows") == "win text\r\n"
+    cmd, kwargs = fake.calls[0]
+    assert cmd[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"] and "Get-Clipboard -Raw" in cmd[4]
+    assert kwargs["creationflags"] == 0x08000000 and kwargs["timeout"] > 0
+    monkeypatch.setattr(wiz, "_clipboard_win32", lambda: "from the API")
+    assert wiz.read_clipboard("Windows") == "from the API"
+
+    def broken() -> str:
+        raise OSError("clipboard locked")
+
+    monkeypatch.setattr(wiz, "_clipboard_win32", broken)
+    _clipboard_tools(monkeypatch, wiz, {"powershell": subprocess.TimeoutExpired("powershell", 8)})
+    assert wiz.read_clipboard("Windows") is None  # never raises
 
 
 # --------------------------------------------------------------------------- old GitHub CLI
@@ -846,18 +1717,22 @@ def test_gh_upgrade_hint_per_os(system: str, expected: str) -> None:
 # --------------------------------------------------------------------------- Windows path limit, pip
 def test_long_windows_project_path_is_refused_before_pip() -> None:
     wiz = load_wizard()
-    # What "Extract All" on a OneDrive-for-Business desktop gives: 109 characters.
-    deep = PureWindowsPath("C:\\Users\\ahmet.yilmaz\\OneDrive - Örnek Teknoloji A.Ş\\Masaüstü\\"
-                           "youtube-automation-main\\youtube-automation-main")
+    # "Extract All" into a new folder on a OneDrive-for-Business desktop: 139 characters.
+    deep = PureWindowsPath("C:\\Users\\ahmet.yilmaz\\OneDrive - Örnek Teknoloji A.Ş\\Masaüstü\\Yeni klasör\\"
+                           "youtube-otomasyon-ucretsiz-surum\\youtube-otomasyon-ucretsiz-surum")
+    # The same without the extra folder (109 characters) fits since the wizard needs no anthropic.
+    onedrive = PureWindowsPath("C:\\Users\\ahmet.yilmaz\\OneDrive - Örnek Teknoloji A.Ş\\Masaüstü\\"
+                               "youtube-automation-main\\youtube-automation-main")
     usual = PureWindowsPath("C:\\Users\\ahmet\\Downloads\\youtube-automation-main\\youtube-automation-main")
     problem = wiz.windows_venv_problem(deep / ".venv", windows=True, long_paths_enabled=False)
     assert problem is not None
     assert str(deep) in problem and f"({len(str(deep))} karakter)" in problem and "C:\\ytauto" in problem
     assert wiz.windows_venv_problem(usual / ".venv", windows=True, long_paths_enabled=False) is None
+    assert wiz.windows_venv_problem(onedrive / ".venv", windows=True, long_paths_enabled=False) is None
     assert wiz.windows_venv_problem(deep / ".venv", windows=True, long_paths_enabled=True) is None
     assert wiz.windows_venv_problem(deep / ".venv", windows=False, long_paths_enabled=False) is None
     # The boundary: every accepted folder leaves room for LONGEST_PACKAGE_PATH below site-packages.
-    for length in range(60, 120):
+    for length in range(60, 160):
         root = PureWindowsPath("C:\\" + "a" * (length - 3))
         accepted = wiz.windows_venv_problem(root / ".venv", windows=True, long_paths_enabled=False) is None
         deepest = root / ".venv" / "Lib" / "site-packages" / ("x" * wiz.LONGEST_PACKAGE_PATH)
@@ -871,7 +1746,8 @@ def _requirement_name(requirement: str) -> str:
 def test_longest_package_path_covers_the_installed_packages() -> None:
     """LONGEST_PACKAGE_PATH must stay above the longest file pip puts below site-packages.
 
-    Checked over the wizard's packages and everything they pull in (as installed here).
+    Checked over the wizard's packages and everything they pull in (as installed here),
+    including the .pyc file pip compiles next to every module (in __pycache__).
     """
     wiz = load_wizard()
     todo = [_requirement_name(r) for r in wiz.VENV_PACKAGES]
@@ -889,8 +1765,13 @@ def test_longest_package_path_covers_the_installed_packages() -> None:
         todo.extend(_requirement_name(r) for r in dist.requires or [] if "extra ==" not in r)
         for item in dist.files or []:
             rel = str(item).replace("\\", "/")
-            if not rel.startswith("..") and "__pycache__" not in rel and len(rel) > longest:
-                longest, where = len(rel), rel
+            if rel.startswith("..") or "__pycache__" in rel:
+                continue
+            folder, _, base = rel.rpartition("/")
+            compiled = f"{folder}/__pycache__/{base[:-3]}.cpython-314.pyc" if rel.endswith(".py") else rel
+            for path in (rel, compiled):
+                if len(path) > longest:
+                    longest, where = len(path), path
     if longest == 0:
         pytest.skip("the wizard's packages are not installed")
     assert longest <= wiz.LONGEST_PACKAGE_PATH, where
@@ -921,7 +1802,7 @@ def test_failed_pip_install_explains_the_cause(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(wiz, "windows_venv_problem", lambda venv: None)
     monkeypatch.setattr(wiz, "_venv_usable", lambda py: True)
     pip_output = ("ERROR: Could not install packages due to an OSError: [Errno 2] No such file or directory: "
-                  "'C:\\\\x\\\\.venv\\\\Lib\\\\site-packages\\\\anthropic\\\\types\\\\x.py'\n"
+                  "'C:\\\\x\\\\.venv\\\\Lib\\\\site-packages\\\\googleapiclient\\\\discovery_cache\\\\x.json'\n"
                   "HINT: This error might have occurred since this system does not have Windows Long Path "
                   "support enabled. You can find information on how to enable this at "
                   "https://pip.pypa.io/warnings/enable-long-paths\n")
@@ -939,8 +1820,8 @@ def test_failed_pip_install_explains_the_cause(tmp_path: Path, monkeypatch: pyte
      True, "C:\\ytauto"),
     ("HINT: ... does not have Windows Long Path support enabled.", False, "C:\\ytauto"),
     (("WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection "
-      "broken by 'NewConnectionError(...)': /simple/anthropic/\nERROR: Could not find a version that satisfies "
-      "the requirement anthropic<3,>=2.20 (from versions: none)"), False, "İnternet bağlantınızı"),
+      "broken by 'NewConnectionError(...)': /simple/google-auth/\nERROR: Could not find a version that satisfies "
+      "the requirement google-auth>=2.29 (from versions: none)"), False, "İnternet bağlantınızı"),
     ("SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'))",
      True, "İnternet bağlantınızı"),
     ("ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device", False, "Diskte yer"),
@@ -1123,68 +2004,227 @@ def test_niche_change_is_made_on_githubs_newest_config(world: World, monkeypatch
     assert "Kanal konusu güncellendi" in capfd.readouterr().out
 
 
-# --------------------------------------------------------------------------- Anthropic key check
-def _anthropic_answer(status: int, body: dict[str, Any]) -> Callable[[Any], Any]:
-    import httpx2
+# --------------------------------------------------------------------------- Gemini key check
+# Error bodies as the Gemini API sends them (research of 2026-12-15: live answers for a wrong
+# key, gemini-cli's test fixtures for quota errors).
+GEMINI_BAD_KEY = {"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.",
+                            "status": "INVALID_ARGUMENT", "details": [
+                                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID",
+                                 "domain": "googleapis.com",
+                                 "metadata": {"service": "generativelanguage.googleapis.com"}},
+                                {"@type": "type.googleapis.com/google.rpc.LocalizedMessage", "locale": "en-US",
+                                 "message": "API key not valid. Please pass a valid API key."}]}}
+GEMINI_DENIED = {"error": {"code": 403, "message": "Permission denied on the service.", "status": "PERMISSION_DENIED",
+                           "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "ACCESS_DENIED",
+                                        "domain": "googleapis.com",
+                                        "metadata": {"service": "generativelanguage.googleapis.com"}}]}}
+_QUOTA_TEXT = ("You exceeded your current quota, please check your plan and billing details. For more information "
+               "on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. To monitor your current "
+               "usage, head to: https://ai.dev/usage?tab=rate-limit. \n* Quota exceeded for metric: "
+               "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: {limit}\n"
+               "Please retry in 59.906331105s.")
+GEMINI_NO_FREE_QUOTA = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": _QUOTA_TEXT.format(limit=0),
+                                  "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                               "retryDelay": "59s"}]}}
+GEMINI_PER_MINUTE = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": _QUOTA_TEXT.format(limit=2),
+                               "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+                                   {"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                    "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                                    "quotaDimensions": {"location": "global", "model": "gemini-3.5-flash-lite"},
+                                    "quotaValue": "2"}]},
+                                   {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "56s"}]}}
+GEMINI_ZERO_QUOTA_VALUE = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded.",
+                                     "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                                  "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel"
+                                                                             "-FreeTier", "quotaValue": "0"}]}]}}
+GEMINI_LOCATION = {"error": {"code": 400, "message": "User location is not supported for the API use.",
+                             "status": "FAILED_PRECONDITION"}}
+GEMINI_NO_FREE_TIER_COUNTRY = {"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": (
+    "Gemini API free tier is not available in your country. Please enable billing on your project in Google AI "
+    "Studio.")}}
+GEMINI_OVERLOADED = {"error": {"code": 503, "message": "The model is overloaded. Please try again later.",
+                               "status": "UNAVAILABLE"}}
+GEMINI_NOT_FOUND = {"error": {"code": 404, "status": "NOT_FOUND", "message": (
+    "models/gemini-3.5-flash-lite is not found for API version v1beta, or is not supported for generateContent. "
+    "Call ListModels to see the list of available models and their supported methods.")}}
+MODEL_LIST = {"models": [
+    {"name": "models/gemini-4-hydrogen", "version": "3.0", "displayName": "Gemini 4 Hydrogen",
+     "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent", "countTokens"], "thinking": True},
+    {"name": "models/gemini-3.5-flash-lite", "outputTokenLimit": 65536,
+     "supportedGenerationMethods": ["generateContent", "countTokens"]}]}
+GENERATED = {"candidates": [{"content": {"role": "model", "parts": [{"text": "OK"}]}, "finishReason": "STOP"}],
+             "usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 1, "totalTokenCount": 7},
+             "modelVersion": "gemini-3.5-flash-lite"}
 
-    def handler(request: Any) -> Any:
-        return httpx2.Response(status, json=body, headers={"request-id": "req_test", "x-should-retry": "false"})
-
-    return handler
+Reply = FakeResponse | type[Exception]
 
 
-def _check_key_against(monkeypatch: pytest.MonkeyPatch, status: int, body: dict[str, Any]) -> str | None:
-    """validate_anthropic_key with the real SDK, against an in-memory API answer."""
-    anthropic = pytest.importorskip("anthropic")
-    import httpx2
+def _check_gemini(monkeypatch: pytest.MonkeyPatch, listing: Reply,
+                  probe: Reply | None = None) -> tuple[Any, list[dict[str, Any]]]:
+    """validate_gemini_key against fake HTTP answers; returns (result, every request made)."""
+    import requests
 
     wiz = load_wizard()
-    real_client = anthropic.Anthropic
+    requests_made: list[dict[str, Any]] = []
 
-    def client(**kwargs: Any) -> Any:
-        transport = httpx2.MockTransport(_anthropic_answer(status, body))
-        return real_client(**kwargs, http_client=httpx2.Client(transport=transport))
+    def answer(reply: Reply | None, request: dict[str, Any]) -> FakeResponse:
+        requests_made.append(request)
+        assert reply is not None, f"unexpected request: {request['url']}"
+        if isinstance(reply, type):
+            raise reply(f"HTTPSConnectionPool(host='generativelanguage.googleapis.com'): key {GEMINI_KEY}")
+        return reply
 
-    monkeypatch.setattr(anthropic, "Anthropic", client)
-    result: str | None = wiz.validate_anthropic_key(ANTHROPIC_KEY)
-    return result
+    def fake_get(url: str, **kwargs: Any) -> FakeResponse:
+        return answer(listing, {"method": "GET", "url": url, **kwargs})
+
+    def fake_post(url: str, **kwargs: Any) -> FakeResponse:
+        return answer(probe, {"method": "POST", "url": url, **kwargs})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    result = wiz.validate_gemini_key(GEMINI_KEY)
+    assert GEMINI_KEY not in result.message
+    for request in requests_made:
+        # The key only ever travels in the x-goog-api-key header.
+        assert request["headers"] == {"x-goog-api-key": GEMINI_KEY}
+        assert GEMINI_KEY not in request["url"] and GEMINI_KEY not in json.dumps(request.get("params"))
+        assert GEMINI_KEY not in json.dumps(request.get("json"))
+        assert request["url"].startswith("https://generativelanguage.googleapis.com/v1beta/models")
+    return result, requests_made
 
 
-def _api_error(kind: str, message: str, error_code: str | None = None) -> dict[str, Any]:
-    error: dict[str, Any] = {"type": kind, "message": message}
-    if error_code is not None:
-        error["details"] = {"error_code": error_code}
-    return {"type": "error", "error": error, "request_id": "req_test"}
+def test_gemini_key_check_lists_models_then_makes_one_tiny_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    result, made = _check_gemini(monkeypatch, FakeResponse(200, MODEL_LIST), FakeResponse(200, GENERATED))
+    assert (result.status, result.message) == ("ok", "")
+    listing, probe = made
+    assert listing["url"] == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert listing["params"] == {"pageSize": 1000}
+    assert probe["url"] == ("https://generativelanguage.googleapis.com/v1beta/models/"
+                            "gemini-3.5-flash-lite:generateContent")
+    assert probe["json"]["generationConfig"]["maxOutputTokens"] <= 32
+    assert len(probe["json"]["contents"]) == 1
 
 
-CREDIT_TEXT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing."
+def test_gemini_key_check_notes_a_missing_preferred_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    listing = {"models": [m for m in MODEL_LIST["models"] if "hydrogen" not in m["name"]]}
+    result, _ = _check_gemini(monkeypatch, FakeResponse(200, listing), FakeResponse(200, GENERATED))
+    assert result.status == "ok" and "gemini-4-hydrogen" in result.message
 
 
-@pytest.mark.parametrize(("status", "body", "expected"), [
-    (400, _api_error("invalid_request_error", CREDIT_TEXT), "kredi yok"),
-    (402, _api_error("billing_error", CREDIT_TEXT), "kredi yok"),
-    (402, _api_error("billing_error", "Payment required."), "kredi yok"),
-    (400, _api_error("billing_error", "Billing problem."), "kredi yok"),
-    (429, _api_error("rate_limit_error", "Monthly limit.", "enforced_spend_limit_reached"), "kullanım sınırına"),
-    (401, _api_error("authentication_error", "invalid x-api-key"), "Anahtar geçersiz"),
-    (400, _api_error("invalid_request_error", "Something else."), "isteği reddetti"),
+@pytest.mark.parametrize(("listing", "status", "expected"), [
+    (FakeResponse(400, GEMINI_BAD_KEY), "invalid", "TAMAMINI"),
+    (FakeResponse(401, {"error": {"code": 401, "status": "UNAUTHENTICATED", "message": "x"}}), "invalid", "TAMAMINI"),
+    (FakeResponse(403, GEMINI_DENIED), "invalid", "TAMAMINI"),
+    (FakeResponse(429, GEMINI_PER_MINUTE), "ok", "yoğun"),
+    (FakeResponse(400, GEMINI_LOCATION), "location", "User location is not supported"),
+    (FakeResponse(503, GEMINI_OVERLOADED), "unreachable", "HTTP 503"),
+    (FakeResponse(200, None), "unreachable", "beklenmeyen"),  # e.g. a captive portal's HTML page
+    (FakeResponse(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Odd request."}}),
+     "unreachable", "Odd request."),
 ])
-def test_anthropic_key_check_explains_account_problems(monkeypatch: pytest.MonkeyPatch, status: int,
-                                                       body: dict[str, Any], expected: str) -> None:
-    problem = _check_key_against(monkeypatch, status, body)
-    assert problem is not None and expected in problem
-    assert ANTHROPIC_KEY not in problem
+def test_gemini_key_check_without_the_tiny_request(monkeypatch: pytest.MonkeyPatch, listing: FakeResponse,
+                                                   status: str, expected: str) -> None:
+    result, made = _check_gemini(monkeypatch, listing)  # a second request would fail the test
+    assert result.status == status and expected in result.message
+    assert len(made) == 1
 
 
-@pytest.mark.parametrize(("status", "body"), [
-    (200, {"id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-           "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "stop_sequence": None,
-           "usage": {"input_tokens": 9, "output_tokens": 2}}),
-    (429, _api_error("rate_limit_error", "Too many requests.")),  # valid key, just busy right now
+@pytest.mark.parametrize("error", ["ConnectionError", "Timeout", "SSLError"])
+def test_gemini_key_check_network_errors(monkeypatch: pytest.MonkeyPatch, error: str) -> None:
+    import requests
+
+    result, _ = _check_gemini(monkeypatch, getattr(requests.exceptions, error))
+    assert result.status == "unreachable" and result.message.startswith("Gemini:")
+
+
+@pytest.mark.parametrize(("probe", "status", "expected"), [
+    (FakeResponse(429, GEMINI_NO_FREE_QUOTA), "no_quota", "limit: 0"),
+    (FakeResponse(429, GEMINI_ZERO_QUOTA_VALUE), "no_quota", "YENİ bir"),
+    (FakeResponse(400, GEMINI_NO_FREE_TIER_COUNTRY), "no_quota", "billing"),
+    (FakeResponse(400, GEMINI_LOCATION), "location", "VPN"),
+    (FakeResponse(403, GEMINI_DENIED), "invalid", "TAMAMINI"),
+    # The key is fine in all of these: busy, Google's trouble, a renamed test model, no network.
+    (FakeResponse(429, GEMINI_PER_MINUTE), "ok", ""),
+    (FakeResponse(503, GEMINI_OVERLOADED), "ok", ""),
+    (FakeResponse(500, None), "ok", ""),
+    (FakeResponse(404, GEMINI_NOT_FOUND), "ok", ""),
+    ("ConnectionError", "ok", ""),
+    ("Timeout", "ok", ""),
 ])
-def test_anthropic_key_check_accepts_a_working_key(monkeypatch: pytest.MonkeyPatch, status: int,
-                                                   body: dict[str, Any]) -> None:
-    assert _check_key_against(monkeypatch, status, body) is None
+def test_gemini_key_check_tiny_request_outcomes(monkeypatch: pytest.MonkeyPatch, probe: Any,
+                                                status: str, expected: str) -> None:
+    import requests
+
+    reply = getattr(requests.exceptions, probe) if isinstance(probe, str) else probe
+    result, made = _check_gemini(monkeypatch, FakeResponse(200, MODEL_LIST), reply)
+    assert result.status == status and expected in result.message
+    assert [r["method"] for r in made] == ["GET", "POST"]
+
+
+def test_limit_zero_is_not_confused_with_other_limits() -> None:
+    wiz = load_wizard()
+    for text in ("limit: 0", "limit:0, model: x", "\nlimit: 0. Please retry in 59s."):
+        assert wiz._ZERO_LIMIT.search(text), text
+    for text in ("limit: 0.5. Please retry", "limit: 05", "limit: 20", "limit: 2"):
+        assert not wiz._ZERO_LIMIT.search(text), text
+
+
+@needs_posix
+def test_gemini_step_asks_until_a_key_works(world: World, monkeypatch: pytest.MonkeyPatch,
+                                            capfd: pytest.CaptureFixture[str]) -> None:
+    wiz = world.wiz
+    full = f"{LOGIN}/kanal"
+    checks = {"AQ.wrong-but-long-enough-key": wiz.KeyCheck("invalid", wiz.GEMINI_INVALID),
+              GEMINI_KEY: wiz.KeyCheck("ok")}
+    seen: list[str] = []
+
+    def validate(key: str) -> Any:
+        seen.append(key)
+        return checks[key]
+
+    monkeypatch.setattr(wiz, "validate_gemini_key", validate)
+    # Empty (clipboard empty too), Ctrl+V as a bare "\x16" (counts as empty), a failed paste,
+    # a wrong key, then the right one.
+    secrets = Prompter([(r"Gemini API anahtarı", ["", "\x16", "v", "AQ.wrong-but-long-enough-key", GEMINI_KEY])])
+    # An old Claude key on GitHub: the user keeps it this time.
+    world.update_state(secrets={full: {"ANTHROPIC_API_KEY": ANTHROPIC_KEY}})
+    world.answer(monkeypatch, Prompter([(r"Ücretli Claude anahtarı GitHub'dan silinsin mi", "h")]), secrets)
+    have = {"ANTHROPIC_API_KEY"}
+    wiz.gemini_step(full, have)
+    assert seen == ["AQ.wrong-but-long-enough-key", GEMINI_KEY]  # the failed paste was never sent
+    assert [c["argv"][2] for c in world.calls_of("secret", "set")] == ["GEMINI_API_KEY"]
+    assert world.state["secrets"][full] == {"GEMINI_API_KEY": GEMINI_KEY, "ANTHROPIC_API_KEY": ANTHROPIC_KEY}
+    assert world.opened_urls == ["https://aistudio.google.com/apikey"]
+    out, err = capfd.readouterr()
+    assert "kredi kartı gerekmez" in out and "EKLEMEYİN" in out and "ürünlerini geliştirmek" in out
+    # A new project, never one with billing (a paid-tier key also passes the key check).
+    assert "YENİ bir proje oluşturun" in out and "Faturalandırması (billing) açık bir proje SEÇMEYİN" in out
+    assert "önerileni seçin" not in out
+    assert out.count("zorunlu") == 2 and "Yalnızca 1 karakter" in err and "TAMAMINI" in err
+    assert len(secrets.asked) == 5
+    assert "ANTHROPIC_API_KEY" in out and "ÜCRETLİDİR" in out and "duruyor ama kullanılmıyor" in out
+    assert f"https://github.com/{full}/settings/secrets/actions" in out
+    assert not world.calls_of("secret", "delete")
+    assert_nothing_private(out + err)
+
+
+@needs_posix
+@pytest.mark.parametrize(("status", "answer", "stored"), [
+    ("location", "", True),  # default: save (GitHub's servers may be allowed)
+    ("no_quota", "", False),  # default: do not save a key that cannot write anything
+    ("no_quota", "e", True),
+])
+def test_gemini_step_offers_to_save_a_key_google_does_not_serve_here(
+        world: World, monkeypatch: pytest.MonkeyPatch, status: str, answer: str, stored: bool) -> None:
+    wiz = world.wiz
+    results = [wiz.KeyCheck(status, "x"), wiz.KeyCheck("ok")]
+    monkeypatch.setattr(wiz, "validate_gemini_key", lambda key: results.pop(0))
+    world.answer(monkeypatch, Prompter([(r"yine de kaydedilsin mi", answer)]),
+                 Prompter([(r"Gemini API anahtarı", GEMINI_KEY)]))
+    have: set[str] = set()
+    wiz.gemini_step(f"{LOGIN}/kanal", have)
+    assert have == {"GEMINI_API_KEY"}
+    assert len(results) == (1 if stored else 0)  # not stored: asked again and checked again
 
 
 # --------------------------------------------------------------------------- Google errors

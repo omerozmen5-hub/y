@@ -85,6 +85,8 @@ class FakeEdge:
     def __init__(self, make_mp3: Callable[[float], bytes]) -> None:
         self.make_mp3 = make_mp3
         self.boundaries = True
+        # Boundary indexes to leave out of the stream (edge-tts#548 drops some boundaries).
+        self.drop: Callable[[int, str], bool] | None = None
         self.fail_times = 0
         self.fail_only_for: str | None = None  # restrict failures to this narration text
         self.hang_times = 0
@@ -123,6 +125,8 @@ class FakeEdge:
                 yield {"type": "audio", "data": audio[:half]}
                 if fake.boundaries:
                     for k, part in enumerate(spoken_parts(self.text)):
+                        if fake.drop is not None and fake.drop(k, part):
+                            continue
                         yield {
                             "type": "WordBoundary",
                             "offset": round((LEAD + k * WORD) * edge_tts.constants.TICKS_PER_SECOND),
@@ -201,6 +205,36 @@ def assert_consistent(narration: Any) -> None:
 
 
 # ----------------------------------------------------------------------------- the installed edge-tts
+def test_installed_edge_tts_is_new_enough() -> None:
+    # Older versions are rejected by Microsoft's service (Sec-MS-GEC v2, October 2026).
+    from importlib.metadata import version
+
+    major, minor, patch = (int(part) for part in version("edge-tts").split(".")[:3])
+    assert (7, 4, 2) <= (major, minor, patch) < (8, 0, 0)
+    root = Path(__file__).resolve().parents[1]
+    assert "edge-tts>=7.4.2,<8" in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert '"edge-tts>=7.4.2,<8",' in (root / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_retry_options_are_passed_only_when_communicate_accepts_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The installed edge-tts (7.4.2+) has max_retries/retry_delay.
+    assert tts._communicate_options() == {"max_retries": 4, "retry_delay": 1.0}
+    edge_tts.Communicate("Hello.", Config().tts.voice, **tts._communicate_options())  # no network
+
+    class OldCommunicate:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%", boundary: str = "SentenceBoundary") -> None:
+            pass
+
+    class PartialCommunicate:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%", max_retries: int = 2) -> None:
+            pass
+
+    monkeypatch.setattr(edge_tts, "Communicate", OldCommunicate)
+    assert tts._communicate_options() == {}
+    monkeypatch.setattr(edge_tts, "Communicate", PartialCommunicate)
+    assert tts._communicate_options() == {"max_retries": 4}
+
+
 def test_installed_edge_tts_matches_what_tts_uses() -> None:
     params = inspect.signature(edge_tts.Communicate).parameters
     assert list(params)[:2] == ["text", "voice"]
@@ -230,6 +264,7 @@ def test_synthesize_scenes_words_and_audio(fake: FakeEdge, tmp_path: Path) -> No
         assert call["voice"] == cfg.tts.voice
         assert call["rate"] == cfg.tts.rate
         assert call["boundary"] == "WordBoundary"
+        assert (call["max_retries"], call["retry_delay"]) == (4, 1.0)  # edge-tts' own retries
 
     assert_consistent(narration)
     assert len(narration.scenes) == 3
@@ -422,11 +457,113 @@ def test_align_case_and_whitespace_tolerant() -> None:
     assert [" ".join(w.text.split()) for w in out] == ["NASA", "flew", "to", "New York."]
 
 
-def test_align_falls_back_to_boundary_text_on_mismatch() -> None:
+def test_align_interpolates_a_word_without_boundary() -> None:
+    # Before edge-tts#548 handling, a skipped word made the whole scene use the raw
+    # boundary texts ("one", "three"): "two" was missing from the captions.
     out = tts._align_boundaries("one two three", [B("one", 0, 1), B("three", 2, 3), B("!", 3, 3)])
-    assert [(w.text, w.start) for w in out] == [("one", 0), ("three", 2)]
-    assert tts._align_boundaries("abc", [B("xyz")]) == [B("xyz")]
+    assert [(w.text, w.start, w.end) for w in out] == [("one", 0, 1), ("two", 1, 2), ("three", 2, 3)]
+
+
+def test_align_estimates_everything_only_when_nothing_matches() -> None:
+    timings = tts._word_timings("abc de", [B("xyz", 0, 1)], 2.0)
+    assert timings.estimated and timings.interpolated == 2
+    assert timings.words == tts._estimate_word_timings("abc de", 2.0)
+    assert tts._align_boundaries("abc", [B("xyz", 0, 1)], 2.0) == [B("abc", 0.0, 2.0)]
     assert tts._align_boundaries("...", [B("...")]) == []
+
+
+def timed_words(text: str, lead: float = 0.1, word: float = 0.3) -> list[tts._Timed]:
+    """What a perfect service would report: one boundary per spoken part."""
+    return [B(part, lead + k * word, lead + k * word + 0.8 * word) for k, part in enumerate(spoken_parts(text))]
+
+
+TEXT = "The ocean holds secrets, and scientists still argue about them. Nobody knows the full answer yet!"
+
+
+def test_align_fully_aligned_case_is_unchanged() -> None:
+    full = timed_words(TEXT)
+    timings = tts._word_timings(TEXT, full, 6.0)
+    assert not timings.estimated and timings.interpolated == 0
+    assert timings.words == [B(token, b.start, b.end) for token, b in zip(TEXT.split(), full)]
+
+
+@pytest.mark.parametrize("every", [2, 3])
+def test_align_with_every_nth_boundary_missing(every: int) -> None:
+    full = timed_words(TEXT)
+    kept = [b for k, b in enumerate(full) if k % every != 1]
+    timings = tts._word_timings(TEXT, kept, 6.0)
+    words = timings.words
+    assert [w.text for w in words] == TEXT.split()  # every narration word, in order
+    assert timings.interpolated == len(full) - len(kept)
+    for k, (w, truth) in enumerate(zip(words, full)):
+        if k % every != 1:
+            assert (w.start, w.end) == (truth.start, truth.end)  # real boundaries keep their times
+        else:  # interpolated inside the gap between its neighbours (or the end of speech)
+            gap_end = words[k + 1].start if k + 1 < len(words) else 6.0
+            assert words[k - 1].end <= w.start <= w.end <= gap_end + 1e-9
+    assert all(a.start <= b.start for a, b in zip(words, words[1:]))
+
+
+def test_align_missing_first_and_last_words_use_the_speech_span() -> None:
+    full = timed_words(TEXT)
+    words = tts._align_boundaries(TEXT, full[2:-2], 6.0)
+    assert [w.text for w in words] == TEXT.split()
+    first, second, third = words[:3]
+    assert first.start == 0.0 and second.end == pytest.approx(full[2].start)
+    assert first.end == pytest.approx(second.start) and third.start == full[2].start
+    # "The" (3+1) and "ocean" (5+1) share the leading gap by length.
+    assert (first.end - first.start) / (second.end - second.start) == pytest.approx(4 / 6)
+    assert words[-1].end == pytest.approx(6.0) and words[-2].start == pytest.approx(full[-3].end)
+    assert words[-3] == B("full", full[-3].start, full[-3].end)
+
+
+def test_align_with_punctuation_only_boundaries_and_gaps() -> None:
+    text = "Wait — what? Yes, really: forty-two percent!"
+    boundaries = [
+        B("Wait", 0.1, 0.4), B("—", 0.4, 0.4), B("?", 0.9, 0.9),  # "what" missing
+        B("Yes", 1.0, 1.3), B(",", 1.3, 1.3), B(":", 1.9, 1.9),  # "really" missing
+        B("forty", 2.0, 2.3), B("two", 2.3, 2.6), B("!", 3.2, 3.2),  # "percent" missing
+    ]
+    words = tts._align_boundaries(text, boundaries, 3.5)
+    assert [w.text for w in words] == ["Wait", "what?", "Yes,", "really:", "forty-two", "percent!"]
+    assert words[1].start == pytest.approx(0.4) and words[1].end == pytest.approx(1.0)
+    assert words[3].start == pytest.approx(1.3) and words[3].end == pytest.approx(2.0)
+    assert (words[4].start, words[4].end) == (2.0, 2.6)
+    assert words[5].start == pytest.approx(2.6) and words[5].end == pytest.approx(3.5)
+
+
+def test_align_hyphenated_word_with_a_missing_piece() -> None:
+    text = "a state-of-the-art idea"
+    boundaries = [B("a", 0.1, 0.2), B("state", 0.2, 0.5), B("the", 0.8, 0.9), B("idea", 1.4, 1.8)]
+    words = tts._align_boundaries(text, boundaries, 2.0)
+    assert [w.text for w in words] == ["a", "state-of-the-art", "idea"]
+    assert words[1].start == 0.2
+    assert words[1].end == pytest.approx(1.4)  # the unmatched "art" stretches to the next word
+
+
+def test_align_ignores_a_boundary_that_would_skip_words_without_time() -> None:
+    # A stray "the" 0.01 s after "ocean" cannot be the "the" five words later.
+    text = "the ocean is deep and the sky is high"
+    boundaries = [B("the", 0.0, 0.2), B("ocean", 0.2, 0.5), B("the", 0.51, 0.52), B("is", 0.6, 0.7)]
+    words = tts._align_boundaries(text, boundaries, 3.0)
+    assert [w.text for w in words] == text.split()
+    assert words[2] == B("is", 0.6, 0.7)  # matched right after "ocean", not after the stray "the"
+
+
+def test_synthesize_captions_every_word_when_boundaries_are_dropped(
+    fake: FakeEdge, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake.drop = lambda k, part: k % 2 == 1 or part == "Last"
+    texts = ("One small step for a man, one giant leap.", "Last words matter most here.")
+    with caplog.at_level(logging.INFO, logger="ytauto.tts"):
+        narration = synthesize(make_script(*texts), "long", Config(), tmp_path)
+    assert_consistent(narration)
+    assert [w.word for w in narration.words] == " ".join(texts).split()
+    assert "their timings were interpolated" in caplog.text
+    assert "estimating word timings" not in caplog.text
+    # Timed words keep the service's times.
+    assert narration.words[0].start == pytest.approx(LEAD, abs=1e-6)
+    assert narration.words[2].start == pytest.approx(LEAD + 2 * WORD, abs=1e-6)
 
 
 def test_estimate_and_clamp() -> None:

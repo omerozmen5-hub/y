@@ -1,6 +1,6 @@
 """End-to-end tests for ytauto.pipeline, fully offline.
 
-Claude (``ScriptWriter.write``), the edge-tts service (``edge_tts.Communicate``) and YouTube
+The script writer (``ScriptWriter.write``), the edge-tts service (``edge_tts.Communicate``) and YouTube
 (``YouTubeUploader``) are faked. TTS post-processing, captions, rendering and the
 thumbnail run for real with ffmpeg at a small resolution. Without a stock footage key
 (Pixabay or Pexels) the media stage uses generated backgrounds, as in production. With a
@@ -105,11 +105,20 @@ def tts_calls(mp3_bytes: Callable[[float], bytes], monkeypatch: pytest.MonkeyPat
     return calls
 
 
-class WriterLog:
-    """Replaces ScriptWriter.write; returns the queued scripts in order."""
+GEMINI_ANSWER = llm.ScriptAnswer(provider="Gemini", model="gemini-4-hydrogen", paid=False)
+CLAUDE_ANSWER = llm.ScriptAnswer(provider="Claude", model="claude-opus-5-5", paid=True)
 
-    def __init__(self, scripts: list[VideoScript]) -> None:
+
+class WriterLog:
+    """Replaces ScriptWriter.write; returns the queued scripts in order.
+
+    Each write records one answer in ``ScriptWriter.answers`` (``answers`` in order; Gemini
+    by default), as the real writer does.
+    """
+
+    def __init__(self, scripts: list[VideoScript], answers: list[llm.ScriptAnswer] | None = None) -> None:
         self.scripts = list(scripts)
+        self.answers = list(answers) if answers is not None else [GEMINI_ANSWER] * len(self.scripts)
         self.calls: list[dict[str, Any]] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> WriterLog:
@@ -119,6 +128,7 @@ class WriterLog:
             log.calls.append({"fmt": fmt, "avoid": list(avoid), "notes": list(notes)})
             if not log.scripts:
                 raise AssertionError("more scripts requested than expected")
+            self.answers.append(log.answers.pop(0))
             return log.scripts.pop(0)
 
         monkeypatch.setattr(llm.ScriptWriter, "write", write)
@@ -182,7 +192,7 @@ def no_upload(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def with_secrets(cfg: Config, *, youtube: bool, pixabay: str | None = None) -> Config:
     cfg.secrets = Secrets(
-        anthropic_api_key="sk-test",
+        gemini_api_key="AQ.test-gemini-key",
         pixabay_api_key=pixabay,
         yt_client_id="client-id" if youtube else None,
         yt_client_secret="client-secret" if youtube else None,
@@ -239,6 +249,7 @@ def test_dry_run_long_end_to_end(cfg: Config, tts_calls: list[dict[str, Any]], n
     assert re.fullmatch(r"\d{8}-\d{6}-long", result.run_id)
     assert result.dry_run is True and result.video_id is None and result.url is None
     assert result.format == "long" and result.topic == "deep sea vents" and result.title == "Life Without Sunlight"
+    assert result.script_writer == "Gemini (gemini-4-hydrogen), free" and result.script_paid is False
 
     # Real video: right size, audio, and as long as the narration (3 scenes + pauses).
     assert result.video_path == workdir / "video.mp4" and result.video_path.is_file()
@@ -509,7 +520,9 @@ def test_shorter_script_requested_after_rate_ladder(cfg: Config, tts_calls: list
     with_secrets(cfg, youtube=False)
     long_script = make_script("short", scenes=4, words_per_scene=9, topic="first topic")
     short_script = make_script("short", scenes=4, words_per_scene=4, topic="second topic")
-    writer = WriterLog([long_script, short_script]).install(monkeypatch)
+    # The first script came from the paid fallback: the run must say so even though the
+    # final (shorter) script was written by Gemini.
+    writer = WriterLog([long_script, short_script], [CLAUDE_ANSWER, GEMINI_ANSWER]).install(monkeypatch)
     monkeypatch.setattr(render, "render_video", fake_render)
     real = tts.synthesize
     attempts: list[tuple[str, str | None]] = []
@@ -534,6 +547,7 @@ def test_shorter_script_requested_after_rate_ladder(cfg: Config, tts_calls: list
     assert "70 seconds" in note and "58-second limit" in note and "at most 30 words" in note
     assert writer.calls[1]["avoid"] == writer.calls[0]["avoid"]
     assert result.topic == "second topic"
+    assert result.script_writer == "Gemini (gemini-4-hydrogen), free" and result.script_paid is True
     workdir = Path(cfg.output_dir) / result.run_id
     assert VideoScript.model_validate_json((workdir / "script.json").read_text()).topic == "second topic"
     # The fake render wrote no real video: the reported duration falls back to the narration's.

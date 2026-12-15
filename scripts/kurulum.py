@@ -8,8 +8,8 @@ Sihirbaz şunları kendisi yapar:
 
 1. Proje için ayrı bir Python ortamı (.venv) kurar ve kendini onun içinde yeniden başlatır.
 2. GitHub'a giriş yaptırır (tarayıcıda onay), repoyu oluşturur ve kodu yükler.
-3. Anthropic (Claude) ve Pixabay anahtarlarını sorar ve gerçekten çalıştıklarını test eder.
-   Elinde eski bir Pexels anahtarı olan, onu da ekleyebilir.
+3. Gemini (Google, ücretsiz) ve Pixabay (ücretsiz) anahtarlarını sorar ve gerçekten
+   çalıştıklarını test eder. Elinde eski bir Pexels anahtarı olan, onu da ekleyebilir.
 4. Google Cloud adımlarında sayfaları tek tek açar, YouTube iznini alır ve videoların
    hangi kanala yükleneceğini gösterir.
 5. Bütün anahtarları GitHub Secrets'a şifreli kaydeder. Anahtarlar diske yazılmaz,
@@ -17,13 +17,16 @@ Sihirbaz şunları kendisi yapar:
 6. GitHub'da bir deneme videosu ürettirir (YouTube'a yüklemeden), indirip açar.
 
 Yarıda kalırsa tekrar çalıştırın: tamamlanan adımlar atlanır. YouTube iznini yenilemek
-veya bir anahtarı değiştirmek için de sihirbazı tekrar çalıştırmanız yeterlidir.
+veya bir anahtarı değiştirmek için de sihirbazı tekrar çalıştırmanız yeterlidir. Daha önce
+bu sihirbazla kurulmuş bir repo, yeni indirilen sürümle güncellenebilir (video geçmişi ve
+ayarlar korunur).
 """
 from __future__ import annotations
 
 import argparse
 import getpass
 import importlib.util
+import inspect
 import json
 import os
 import platform
@@ -31,9 +34,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import webbrowser
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -46,7 +51,8 @@ from urllib.parse import unquote, urlparse
 MIN_PYTHON = (3, 10)
 # `gh secret list --json` (used to skip keys that are already stored) first appeared in
 # GitHub CLI 2.36.0; every other gh flag and JSON field used below is older (checked
-# against the gh 2.30-2.45 sources). Older releases fail with "unknown flag".
+# against the gh 2.30-2.45 sources; `gh repo list <owner> --json name,description,isFork,
+# isArchived,pushedAt --limit` against gh 2.36.0). Older releases fail with "unknown flag".
 MIN_GH = (2, 36)
 TOTAL_STEPS = 7
 
@@ -58,13 +64,20 @@ REMOTE_REF = f"refs/remotes/origin/{BRANCH}"
 WORKFLOW_FILE = "youtube.yml"
 DEFAULT_REPO_NAME = "youtube-otomasyon"
 REPO_DESCRIPTION = "Otomatik YouTube kanalı (ytauto)"
-DEFAULT_MODEL = "claude-opus-5-5"
+CONFIG_FILE = "config.yaml"
+# A byte-identical, never edited copy of the version's config.yaml. An update merges the
+# user's changes on GitHub against the copy that the installed version shipped (its merge base).
+CONFIG_TEMPLATE_FILE = "scripts/config.default.yaml"
 DEFAULT_HISTORY_FILE = "data/history.json"
+# Files whose presence on GitHub's main branch marks the repo as a ytauto project.
+YTAUTO_MARKERS = ("scripts/kurulum.py", "src/ytauto/__init__.py")
+# Shell launchers that must stay executable in git (macOS/Linux run them directly).
+EXECUTABLE_FILES = ("kurulum.sh", "KURULUM.command")
 CHILD_ENV = "YTAUTO_KURULUM_CHILD"
 TURKEY_UTC_OFFSET = 3  # Türkiye has used UTC+3 all year round since 2016
 
+# What the wizard itself imports (key checks, YouTube permission, YAML), not the runtime's needs.
 VENV_PACKAGES = [
-    "anthropic>=2.20,<3",
     "google-auth-oauthlib>=1.2",
     "google-api-python-client>=2.130",
     "google-auth>=2.29",
@@ -72,13 +85,19 @@ VENV_PACKAGES = [
     "PyYAML>=6.0",
 ]
 
+GEMINI_SECRET = "GEMINI_API_KEY"
+# Optional since Gemini writes the scripts: never asked for; an existing secret is left alone.
 ANTHROPIC_SECRET = "ANTHROPIC_API_KEY"
 PIXABAY_SECRET = "PIXABAY_API_KEY"
 PEXELS_SECRET = "PEXELS_API_KEY"
 YOUTUBE_SECRETS = ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")
-SECRET_NAMES = (ANTHROPIC_SECRET, PIXABAY_SECRET, PEXELS_SECRET, *YOUTUBE_SECRETS)
+SECRET_NAMES = (GEMINI_SECRET, PIXABAY_SECRET, PEXELS_SECRET, *YOUTUBE_SECRETS)
 
-URL_ANTHROPIC_KEYS = "https://platform.claude.com/keys/api-keys"
+URL_GEMINI_KEYS = "https://aistudio.google.com/apikey"
+# Gemini REST API. The key always travels in the x-goog-api-key header, never in a URL.
+URL_GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_PREFERRED_MODEL = "gemini-4-hydrogen"  # the best model of the free tier (only reported)
+GEMINI_PROBE_MODEL = "gemini-3.5-flash-lite"  # the largest free daily quota: a tiny test request
 URL_PIXABAY_REGISTER = "https://pixabay.com/accounts/register/"
 URL_PIXABAY_API_DOCS = "https://pixabay.com/api/docs/"
 URL_PIXABAY_API = "https://pixabay.com/api/"
@@ -103,11 +122,13 @@ WAIT_POLL_SECONDS = 0.5  # how often a blocking wait checks for Ctrl+C (see run_
 WATCH_ATTEMPTS = 4  # `gh run watch` is restarted if the connection drops mid-run
 
 # Windows without long path support cannot open a path of 260 (MAX_PATH) characters or
-# more. The longest file the packages in VENV_PACKAGES install is 123 characters long below
-# site-packages (anthropic 2.20; 148 for its compiled .pyc in __pycache__). The project
-# folder must be short enough for LONGEST_PACKAGE_PATH, which leaves room for both.
+# more. The longest file the packages in VENV_PACKAGES (and their dependencies) install is
+# 84 characters long below site-packages (google-api-python-client 2.204: a discovery
+# document); the longest compiled .pyc is 89 (google-api-core 2.46, in __pycache__). The
+# project folder must be short enough for LONGEST_PACKAGE_PATH, which leaves room for both
+# plus some growth in newer package versions.
 WINDOWS_MAX_PATH = 260
-LONGEST_PACKAGE_PATH = 150
+LONGEST_PACKAGE_PATH = 110
 SHORT_FOLDER_EXAMPLE = "C:\\ytauto"
 
 TrialOutcome = Literal["passed", "failed", "skipped", "unknown"]
@@ -216,28 +237,355 @@ def ask_yes(question: str, default: bool = True) -> bool:
         info("Lütfen 'e' (evet) veya 'h' (hayır) yazın.")
 
 
+# --------------------------------------------------------------------------- secrets: input
+SecretKind = Literal["gemini", "pixabay", "pexels"]
+
+
+@dataclass(frozen=True)
+class SecretRule:
+    """What a key of one kind looks like (to pick it out of extra copied text)."""
+
+    token: re.Pattern[str]  # a whole word that is a plausible key
+    inside: re.Pattern[str]  # a plausible key glued to other text (spaces already removed)
+    min_length: int  # anything shorter is a failed paste, not a key
+    # Default answer when a key found in the clipboard is offered. Only a shape specific
+    # enough to be this kind of key is offered with "yes" as the default.
+    clipboard_default: bool = True
+
+
+SECRET_RULES: dict[str, SecretRule] = {
+    # Google API keys are "AIza" + 35 characters; newer AI Studio keys start with "AQ.".
+    "gemini": SecretRule(re.compile(r"AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_.-]{20,}"),
+                         re.compile(r"AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_.-]{20,}"), 20),
+    # Pixabay: digits, a dash, then hex digits.
+    "pixabay": SecretRule(re.compile(r"\d{4,}-[0-9A-Fa-f]{16,}"), re.compile(r"\d{4,}-[0-9A-Fa-f]{16,}"), 15),
+    # Pexels: a long run of letters and digits. That shape is common (it also matches inside
+    # other keys), so a clipboard match is only offered with "no" as the default.
+    "pexels": SecretRule(re.compile(r"[A-Za-z0-9]{30,}"), re.compile(r"[A-Za-z0-9]{30,}"), 20,
+                         clipboard_default=False),
+}
+_QUOTES = "\"'`\u2018\u2019\u201c\u201d\u00ab\u00bb"  # straight, curly and angle quotes
+CLIPBOARD_TIMEOUT_SECONDS = 8
+CF_UNICODETEXT = 13
+CREATE_NO_WINDOW = 0x08000000  # subprocess.CREATE_NO_WINDOW, which exists only on Windows
+
+
+def _is_control(ch: str) -> bool:
+    """Control, format and other invisible non-space characters (Unicode category C*)."""
+    return unicodedata.category(ch).startswith("C")
+
+
+def _key_tokens(text: str) -> list[str]:
+    """The words of ``text`` without invisible characters and surrounding quotes."""
+    visible = "".join(ch for ch in text if ch.isspace() or not _is_control(ch))
+    words = (word.strip(_QUOTES) for word in visible.split())
+    return [word for word in words if word]
+
+
+# Key kinds from the most to the least distinctive shape. A kind never takes a key that
+# has the shape of a kind before it in this list.
+_KINDS_BY_SHAPE: tuple[SecretKind, ...] = ("gemini", "pixabay", "pexels")
+
+
+def _more_distinctive_kinds(kind: SecretKind) -> tuple[SecretKind, ...]:
+    return _KINDS_BY_SHAPE[:_KINDS_BY_SHAPE.index(kind)]
+
+
+def _other_kinds_keys(text: str, kind: SecretKind) -> str:
+    """``text`` with every key of a more distinctive kind blanked out.
+
+    The Gemini key copied in step 4 is often still in the clipboard in step 5, and the
+    Pexels pattern matches inside it: it must never be offered (or sent) as a Pexels key.
+    """
+    for other in _more_distinctive_kinds(kind):
+        text = SECRET_RULES[other].inside.sub(" ", text)
+    return text
+
+
+def find_key(text: str, kind: SecretKind) -> str | None:
+    """A plausible key of this kind in ``text`` (which may hold other words too), else None.
+
+    Keys of another kind (e.g. a Gemini key when a Pexels key is wanted) are never returned.
+    """
+    rule = SECRET_RULES[kind]
+    tokens = _key_tokens(text)
+    for token in tokens:
+        if rule.token.fullmatch(token) and not _belongs_to_another_kind(token, kind):
+            return token
+    glued = _other_kinds_keys("".join(tokens), kind)  # e.g. "key=AIza..." or a key split over two lines
+    m = rule.inside.search(glued)
+    return m.group(0) if m else None
+
+
+def _belongs_to_another_kind(token: str, kind: SecretKind) -> bool:
+    return any(SECRET_RULES[other].inside.search(token) for other in _more_distinctive_kinds(kind))
+
+
+def clean_secret(text: str, kind: SecretKind) -> str:
+    """The key from what was typed or pasted: no spaces, line breaks, invisible characters or
+    quotes. When the text holds a plausible key of this kind among other words, only the key;
+    any other shape is kept as it is (key formats change; the online check decides)."""
+    return find_key(text, kind) or "".join(_key_tokens(text)).strip(_QUOTES)
+
+
+def mask_preview(value: str) -> str:
+    """At most the first 4 and the last 4 characters, e.g. "AIza...AbCd" (safe to print)."""
+    shown = min(4, len(value) // 4)
+    return f"{value[:shown]}...{value[-shown:]}" if shown else "***"
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
 def paste_hint() -> str:
     system = platform.system()
     if system == "Windows":
-        return "Ctrl+V; olmazsa farenin sağ tuşu"
+        return "Ctrl+V veya farenin sağ tuşu"
     if system == "Darwin":
         return "Cmd+V"
-    return "Ctrl+Shift+V"
+    return "Ctrl+Shift+V veya farenin sağ tuşu"
 
 
-def ask_secret(question: str) -> str:
-    """Read a secret without echo. Returns "" when the user just presses Enter."""
-    info(f"(Yapıştırmak için {paste_hint()}. Değer güvenlik için ekranda GÖRÜNMEZ;")
-    info(" yapıştırdıktan sonra Enter'a basın.)")
+def _retry_paste_hint() -> str:
+    """Another way to paste than the usual shortcut (Turkish, for after a failed paste)."""
+    system = platform.system()
+    if system == "Windows":
+        return "Farenin sağ tuşuyla yapıştırmayı deneyin"
+    if system == "Darwin":
+        return "Cmd+V ile (veya Düzen > Yapıştır menüsünden) yapıştırmayı deneyin"
+    return "Farenin sağ tuşu > Yapıştır (Paste) ile yapıştırmayı deneyin"
+
+
+@dataclass(frozen=True)
+class WinConsole:
+    """The msvcrt console functions the masked reader needs (replaced in tests)."""
+
+    getwch: Callable[[], str]
+    putwch: Callable[[str], object]
+    kbhit: Callable[[], object]
+
+
+def _windows_console() -> WinConsole | None:
+    """The Windows console, or None when stdin is not an interactive console (redirected)."""
+    if sys.platform != "win32":
+        return None
+    import msvcrt
+
+    stdin = sys.stdin
+    # Like getpass.win_getpass: a replaced or redirected stdin is read as a plain line.
+    if stdin is None or not stdin.isatty() or stdin is not sys.__stdin__:
+        return None
+    return WinConsole(msvcrt.getwch, msvcrt.putwch, msvcrt.kbhit)
+
+
+def _paste_text(text: str) -> str:
+    """Clipboard text as typed characters: invisible ones dropped, whitespace runs as one space."""
+    visible = "".join(ch for ch in text if ch.isspace() or not _is_control(ch))
+    return " ".join(visible.split())
+
+
+def read_masked_windows(prompt: str, console: WinConsole, clipboard: Callable[[], str | None]) -> str:
+    """Read a secret in the Windows console, echoing one '*' per character.
+
+    getpass.getpass shows nothing at all there, and in the classic console Ctrl+V often
+    arrives as the control character 0x16 instead of the clipboard text (so the "key" was
+    that one character). Here Ctrl+V reads the clipboard itself. Enter ends, Ctrl+C interrupts,
+    Backspace deletes one character, Esc clears everything; arrow and function keys and
+    other control characters are ignored.
+    """
+    def put(text: str) -> None:
+        for ch in text:
+            console.putwch(ch)
+
+    put(prompt)
+    chars: list[str] = []
+    while True:
+        ch = console.getwch()
+        if ch in ("\r", "\n"):
+            break
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        if ch in ("\x00", "\xe0"):  # prefix of an arrow/function key: swallow its key code
+            console.getwch()
+            continue
+        if ch == "\x08":
+            if chars:
+                chars.pop()
+                put("\b \b")
+            continue
+        if ch == "\x1b":
+            put("\b \b" * len(chars))
+            chars.clear()
+            continue
+        if ch == "\x16":
+            pasted = _paste_text(clipboard() or "")
+            chars.extend(pasted)
+            put("*" * len(pasted))
+            continue
+        if _is_control(ch):
+            continue
+        chars.append(ch)
+        put("*")
+    # A paste that ended with a line break leaves "\n" waiting: it must not answer the next question.
+    while console.kbhit():
+        console.getwch()
+    put("\r\n")
+    return "".join(chars)
+
+
+def _getpass_shows_stars() -> bool:
+    """Whether this Python's getpass accepts echo_char (3.14+), so it can show '*' per character."""
     try:
-        raw = getpass.getpass(f"  {question}: ")
+        params = inspect.signature(getpass.getpass).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "echo_char" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _read_secret_raw(prompt: str) -> str:
+    if _is_windows():
+        console = _windows_console()
+        if console is None:
+            return _read_line(prompt)
+        return read_masked_windows(prompt, console, read_clipboard)
+    read: Callable[..., str] = getpass.getpass
+    try:
+        return read(prompt, echo_char="*") if _getpass_shows_stars() else read(prompt)
     except EOFError as exc:
         raise SetupError(_INPUT_CLOSED) from exc
-    value = raw.strip().strip('"').strip("'").strip()
-    if value:
+
+
+def _secret_hint() -> None:
+    if _is_windows():
+        echo = "stars" if _windows_console() is not None else "plain"
+    else:
+        echo = "stars" if _getpass_shows_stars() else "hidden"
+    info(f"(Yapıştırmak için {paste_hint()}, sonra Enter.")
+    if echo == "stars":
+        info(" Her karakter ekranda '*' olarak görünür.")
+    elif echo == "hidden":
+        info(" Güvenlik için yapıştırdığınız ekranda hiç görünmez, imleç de kıpırdamaz; bu normaldir.")
+    else:
+        info(" Bu pencerede yapıştırdığınız ekranda görünür; ekranı kimseyle paylaşmayın.")
+    info(" Anahtarı kopyaladıysanız yalnızca Enter'a basmanız da yeterli; panodan ben alırım.)")
+
+
+def _key_from_clipboard(kind: SecretKind) -> str:
+    """After an empty answer: the key in the clipboard, if the user confirms it ("" otherwise)."""
+    text = read_clipboard()
+    key = find_key(text, kind) if text else None
+    if key is None:
+        info("Anahtar girilmedi (panoda da bu türde bir anahtar yok).")
+        return ""
+    remember_secret(key)
+    info(f"Panoda bir anahtar var: {mask_preview(key)} ({len(key)} karakter)")
+    return key if ask_yes("Panodaki bu anahtar kullanılsın mı?", SECRET_RULES[kind].clipboard_default) else ""
+
+
+def ask_secret(question: str, kind: SecretKind) -> str:
+    """Read a key without showing it. Returns "" when nothing was entered (and the clipboard
+    held no key the user wanted). The key is never printed, only a masked preview."""
+    _secret_hint()
+    min_length = SECRET_RULES[kind].min_length
+    while True:
+        value = clean_secret(_read_secret_raw(f"  {question}: "), kind)
+        if not value:
+            value = _key_from_clipboard(kind)
+            if not value:
+                return ""
+        elif len(value) < min_length:
+            fail(f"Yalnızca {len(value)} karakter alındı; anahtar tam yapıştırılamamış görünüyor.")
+            info(f"{_retry_paste_hint()}. Ya da anahtarı yeniden kopyalayıp burada yalnızca Enter'a basın.")
+            continue
         remember_secret(value)
-        info(f"({len(value)} karakter alındı.)")
-    return value
+        info(f"Alındı: {mask_preview(value)} ({len(value)} karakter)")
+        return value
+
+
+# --------------------------------------------------------------------------- secrets: clipboard
+def _clipboard_command(cmd: Sequence[str], *, creationflags: int = 0) -> str | None:
+    """Output of a clipboard tool, or None if it is missing, fails or hangs."""
+    if shutil.which(cmd[0]) is None:
+        return None
+    try:
+        proc = subprocess.run(list(cmd), stdin=subprocess.DEVNULL, capture_output=True, check=False,
+                              timeout=CLIPBOARD_TIMEOUT_SECONDS, creationflags=creationflags)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return bytes(proc.stdout).decode("utf-8", errors="replace").lstrip("\ufeff") or None
+
+
+def _clipboard_win32() -> str | None:
+    """The clipboard text through the Windows API (None elsewhere or on any failure)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Explicit types: the default int return type would cut 64-bit handles in half.
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    for attempt in range(5):  # another program may hold the clipboard for a moment
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05 * (attempt + 1))
+    else:
+        return None
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return None
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def read_clipboard(system: str | None = None) -> str | None:
+    """The text in the clipboard, or None. Never raises and never prints the content."""
+    try:
+        name = system or platform.system()
+        if name == "Windows":
+            try:
+                text = _clipboard_win32()
+            except Exception:  # ctypes problems: the PowerShell fallback below
+                text = None
+            if text:
+                return text
+            return _clipboard_command(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+                creationflags=CREATE_NO_WINDOW)
+        if name == "Darwin":
+            return _clipboard_command(["pbpaste"])
+        commands = [["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]]
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.insert(0, ["wl-paste", "--no-newline"])
+        for cmd in commands:
+            text = _clipboard_command(cmd)
+            if text:
+                return text
+        return None
+    except Exception:  # the clipboard is only a convenience: never let it stop the setup
+        return None
 
 
 def wait_enter(text: str = "Hazır olunca Enter'a basın") -> None:
@@ -369,7 +717,7 @@ def run_interruptibly(func: Callable[[], _T], *, name: str = "ytauto-bekleme") -
 
 # --------------------------------------------------------------------------- paths & yaml
 def config_path() -> Path:
-    return ROOT / "config.yaml"
+    return ROOT / CONFIG_FILE
 
 
 def workflow_path() -> Path:
@@ -759,9 +1107,40 @@ def git_dir() -> Path:
     return path if path.is_absolute() else ROOT / path
 
 
+def _launchers_present() -> list[str]:
+    return [name for name in EXECUTABLE_FILES if (ROOT / name).is_file()]
+
+
+def _make_launchers_executable_on_disk() -> None:
+    """Give the shell launchers their exec bit on macOS/Linux (an unzip tool may have dropped it).
+
+    With core.fileMode=true, git would otherwise see the 644 file as a mode change.
+    """
+    if os.name == "nt":
+        return
+    for name in _launchers_present():
+        path = ROOT / name
+        try:
+            path.chmod(path.stat().st_mode | 0o111)
+        except OSError:
+            pass
+
+
+def _mark_launchers_executable_in_index() -> None:
+    """Track the shell launchers as executable (100755) whatever the OS and core.fileMode.
+
+    git on Windows (core.fileMode=false) stores new files as 100644, and then a Mac or Linux
+    clone of the repo cannot run kurulum.sh / KURULUM.command directly.
+    """
+    for name in _launchers_present():
+        git(["update-index", "--chmod=+x", "--", name], check=False)
+
+
 def commit_all(message: str) -> bool:
     """Commit every change (ignored files stay out). Returns True if a commit was made."""
+    _make_launchers_executable_on_disk()
     git(["add", "-A"])
+    _mark_launchers_executable_in_index()
     has_head = git(["rev-parse", "--verify", "-q", "HEAD"], check=False).returncode == 0
     if has_head and git(["diff", "--cached", "--quiet"], check=False).returncode == 0:
         return False
@@ -933,17 +1312,158 @@ def _remote_history_json() -> str | None:
     return proc.stdout if isinstance(entries, list) else None
 
 
-def adopt_remote_history() -> None:
+def remote_is_ytauto() -> bool:
+    """Whether GitHub's main branch (fetched to REMOTE_REF) is itself a ytauto project."""
+    return all(git(["cat-file", "-e", f"{REMOTE_REF}:{path}"], check=False).returncode == 0
+               for path in YTAUTO_MARKERS)
+
+
+def _blob_id(rev: str, path: str) -> str | None:
+    proc = git(["rev-parse", "--verify", "-q", f"{rev}:{path}"], check=False)
+    value = (proc.stdout or "").strip()
+    return value if proc.returncode == 0 and value else None
+
+
+def _blob_text(blob: str) -> str:
+    return git(["cat-file", "blob", blob]).stdout
+
+
+def _original_config_blob() -> str | None:
+    """config.yaml as the version installed on GitHub shipped it (the merge base of an update).
+
+    That is its pristine copy CONFIG_TEMPLATE_FILE. Versions before that copy existed: the
+    config.yaml of the remote's root commit(s), else of the oldest commit that added it (when
+    the repo had unrelated history before), which is right for the first update only.
+    """
+    template = _blob_id(REMOTE_REF, CONFIG_TEMPLATE_FILE)
+    if template is not None:
+        return template
+    for root in _git_lines(["rev-list", "--max-parents=0", REMOTE_REF]):
+        blob = _blob_id(root, CONFIG_FILE)
+        if blob is not None:
+            return blob
+    added = _git_lines(["log", "--format=%H", "--diff-filter=A", REMOTE_REF, "--", CONFIG_FILE])
+    return _blob_id(added[-1], CONFIG_FILE) if added else None
+
+
+def _flat_yaml(text: str) -> dict[tuple[str, ...], Any] | None:
+    """{key path: value} of a YAML mapping (lists are values), or None if it is not one."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    flat: dict[tuple[str, ...], Any] = {}
+
+    def walk(node: dict[Any, Any], prefix: tuple[str, ...]) -> None:
+        for key, value in node.items():
+            if isinstance(value, dict) and value:
+                walk(value, (*prefix, str(key)))
+            else:
+                flat[(*prefix, str(key))] = value
+
+    walk(data, ())
+    return flat
+
+
+_MISSING = object()
+
+
+def _keeps_changes(original: str, github: str, candidate: str) -> bool:
+    """Whether ``candidate`` is valid YAML with every value the user changed on GitHub."""
+    base, theirs, new = _flat_yaml(original), _flat_yaml(github), _flat_yaml(candidate)
+    if base is None or theirs is None or new is None:
+        return False
+    changed = {k for k in base.keys() | theirs.keys() if base.get(k, _MISSING) != theirs.get(k, _MISSING)}
+    return all(new.get(k, _MISSING) == theirs.get(k, _MISSING) for k in changed)
+
+
+def _merge_text(github: str, original: str, new: str) -> str | None:
+    """A clean three-way merge (git merge-file) of the user's and the new changes, else None."""
+    with tempfile.TemporaryDirectory(prefix="ytauto-config-") as tmp:
+        paths = []
+        for name, text in (("github.yaml", github), ("original.yaml", original), ("new.yaml", new)):
+            path = Path(tmp) / name
+            path.write_bytes(text.encode("utf-8"))
+            paths.append(str(path))
+        proc = git(["merge-file", "-p", "-q", *paths], check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def updated_config_text(original: str, github: str, new: str) -> str | None:
+    """The new config.yaml with the user's changes from GitHub's copy carried over, or None.
+
+    A three-way merge (original -> GitHub's copy, original -> new version). The niche, the
+    value the wizard itself edits, often sits right below a comment that a new version
+    rewrote, which stops a line-based merge; so the merge is tried again with the user's
+    niche already written into the original and the new file. A candidate is only used if
+    every value the user changed on GitHub is in it.
+    """
+    candidates = [_merge_text(github, original, new)]
+    key = ("channel", "niche")
+    niche = (_flat_yaml(github) or {}).get(key)
+    if isinstance(niche, str) and niche != (_flat_yaml(original) or {}).get(key):
+        new_with_niche = _replace_niche(new, niche) or new
+        candidates.append(_merge_text(github, _replace_niche(original, niche) or original, new_with_niche))
+        candidates.append(new_with_niche)  # enough when the niche is all the user changed
+    candidates.append(new)  # enough when only comments or spacing were changed on GitHub
+    return next((text for text in candidates if text is not None and _keeps_changes(original, github, text)), None)
+
+
+def _choose_config_for_update() -> None:
+    """Pick config.yaml for an update of an earlier installation (after ``reset --soft``).
+
+    Untouched on GitHub (same as the installed version shipped it): the new version's file. Changed
+    there (the user or the niche step edited it): GitHub's copy, with the new version's other
+    changes merged in when that is possible without losing anything. On any doubt: GitHub's.
+    """
+    try:
+        github_blob = _blob_id(REMOTE_REF, CONFIG_FILE)
+        if github_blob is None:
+            return  # GitHub has no config.yaml: the new one is used
+        original_blob = _original_config_blob()
+        if original_blob == github_blob:
+            info("config.yaml GitHub'da hiç değiştirilmemiş; yeni sürümdeki kullanılıyor.")
+            return
+        if original_blob is None:
+            raise SetupError("no original config.yaml on GitHub")
+        github = _blob_text(github_blob)
+        new = config_path().read_bytes().decode("utf-8").replace("\r\n", "\n")
+        updated = updated_config_text(_blob_text(original_blob), github, new)
+        if updated is not None:
+            config_path().write_bytes(updated.encode("utf-8"))
+            ok("config.yaml: yeni sürüm kullanılıyor; GitHub'da yaptığınız değişiklikler (ör. kanal konusu) korundu.")
+            return
+        git(["checkout", REMOTE_REF, "--", CONFIG_FILE])
+        warn("config.yaml GitHub'da değiştirilmiş; ayarlarınız kaybolmasın diye GitHub'daki hâli olduğu gibi")
+        warn("korundu (yeni sürümdeki config.yaml kullanılmadı).")
+    except Exception:  # never lose the user's settings because of a comparison problem
+        git(["checkout", REMOTE_REF, "--", CONFIG_FILE], check=False)
+        warn("config.yaml karşılaştırılamadı; GitHub'daki hâli olduğu gibi korundu.")
+
+
+def adopt_remote_history(*, update: bool = False) -> bool:
     """Make the local project the new content of the (unrelated) remote branch.
 
     The new commit is placed on top of the remote history, so the push is a normal
     fast-forward (no force push): the old files stay recoverable in the repository's
-    history, and the channel's video history file (if it has one) is kept.
+    history, and the channel's video history file (if it has one) is kept. With ``update``
+    (the remote is an earlier ytauto installation) config.yaml is chosen by
+    _choose_config_for_update. Returns False when nothing differs from GitHub (no commit).
     """
     git(["reset", "-q", "--soft", REMOTE_REF])
+    if update:
+        _choose_config_for_update()  # first: config.yaml says where the history file is
     if _remote_history_json() is not None:
         git(["checkout", REMOTE_REF, "--", history_file()])
-    commit_all("ytauto kurulumu (repo içeriği bu projeyle değiştirildi)")
+    if update:
+        return commit_all("ytauto güncellendi (yeni sürüm; video geçmişi ve ayarlar korundu)")
+    return commit_all("ytauto kurulumu (repo içeriği bu projeyle değiştirildi)")
 
 
 def detach_origin(url: str) -> None:
@@ -977,6 +1497,8 @@ def connect_existing(repo: RepoInfo) -> bool:
     if shares_history():
         sync_and_push(repo.full_name)
         return True
+    if remote_is_ytauto():
+        return update_earlier_setup(repo)
     blank()
     warn(f"DİKKAT: GitHub'daki '{repo.full_name}' reposu dolu ve bu projeyle ilgisi yok.")
     warn("Bu repoyu kullanırsanız içindeki TÜM dosyalar bu projenin dosyalarıyla DEĞİŞTİRİLİR")
@@ -988,6 +1510,27 @@ def connect_existing(repo: RepoInfo) -> bool:
         remove_origin()
         return False
     adopt_remote_history()
+    sync_and_push(repo.full_name)
+    return True
+
+
+def update_earlier_setup(repo: RepoInfo) -> bool:
+    """Bring a repo that an earlier run of this wizard set up to this folder's version.
+
+    The repo's history is kept (a new commit on top, no force push), and with it the
+    channel's video history and the user's settings in config.yaml. False = left untouched.
+    """
+    blank()
+    info(f"'{repo.full_name}' reposu daha önce bu sihirbazla kurulmuş.")
+    info("Repo bu klasördeki (yeni) sürüme güncellenecek. Kanalın video geçmişi ve ayarlarınız")
+    info("(config.yaml, ör. kanal konusu) korunur; GitHub'a kaydettiğiniz anahtarlar olduğu gibi kalır.")
+    info("Eski sürüm repo geçmişinde durmaya devam eder.")
+    if not ask_yes("Güncellensin mi?", True):
+        info("Bu repoya dokunulmadı.")
+        remove_origin()
+        return False
+    if not adopt_remote_history(update=True):
+        ok("GitHub'daki repo zaten bu sürümde.")
     sync_and_push(repo.full_name)
     return True
 
@@ -1014,10 +1557,42 @@ def create_repo(login: str, name: str) -> str:
     return full
 
 
+def _looks_like_ytauto(description: str) -> bool:
+    return description.strip() == REPO_DESCRIPTION or "ytauto" in description.lower()
+
+
+def earlier_setups(login: str) -> list[str]:
+    """Names of the user's repos that this wizard created before, most recently pushed first.
+
+    Recognised by the description the wizard gives a new repo. Forks and archived repos are
+    left out; any problem just means no suggestion.
+    """
+    proc = gh(["repo", "list", login, "--json", "name,description,isFork,isArchived,pushedAt",
+               "--limit", "200"], check=False)
+    if proc.returncode != 0:
+        return []
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return []
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    found: list[tuple[datetime, str]] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("isFork") or item.get("isArchived"):
+            continue
+        name, description = item.get("name"), item.get("description")
+        if isinstance(name, str) and name and isinstance(description, str) and _looks_like_ytauto(description):
+            pushed = _parse_time(item.get("pushedAt")) if item.get("pushedAt") else None
+            found.append((pushed or oldest, name))
+    found.sort(key=lambda entry: entry[0], reverse=True)
+    return [name for _, name in found]
+
+
 def setup_repo(login: str) -> str:
     step_title(3, "GitHub deposu (repo)")
     ensure_git_repo(login)
     url = origin_url()
+    declined: set[str] = set()  # repos the user did not want to use (not suggested again)
     if url is not None:
         full = parse_github_repo(url)
         existing = repo_info(full) if full else None
@@ -1026,11 +1601,23 @@ def setup_repo(login: str) -> str:
             ok(f"Bu klasör GitHub'daki repoya bağlı: {existing.full_name}")
             if connect_existing(existing):
                 return existing.full_name
+            declined.add(existing.full_name.split("/", 1)[1])
         else:
             detach_origin(url)
 
+    earlier = [name for name in earlier_setups(login) if name not in declined]
+    if len(earlier) == 1:
+        info(f"Daha önce kurduğunuz repo bulundu: {login}/{earlier[0]}")
+        info("Onu güncellemek için yalnızca Enter'a basın; yeni bir repo için başka bir ad yazın.")
+    elif earlier:
+        info("Daha önce kurduğunuz repolar bulundu (en son kullanılan en üstte):")
+        for item in earlier:
+            info(f"  - {login}/{item}")
+        info(f"En son kullanılanı ({earlier[0]}) güncellemek için yalnızca Enter'a basın; başka biri için")
+        info("adını, yeni bir repo için yeni bir ad yazın.")
     while True:
-        name = ask("Repo adı", DEFAULT_REPO_NAME)
+        default = next((item for item in earlier if item not in declined), DEFAULT_REPO_NAME)
+        name = ask("Repo adı", default)
         if name.lower().endswith(".git"):
             name = name[:-4]
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", name) or name in (".", ".."):
@@ -1047,6 +1634,7 @@ def setup_repo(login: str) -> str:
         set_origin(existing.full_name)
         if connect_existing(existing):
             return existing.full_name
+        declined.add(name)
 
 
 # --------------------------------------------------------------------------- secrets
@@ -1084,104 +1672,19 @@ def keep_existing(name: str, have: set[str], question: str = "Değiştirmek iste
     return True
 
 
-# --------------------------------------------------------------------------- step 4: Anthropic
-def _anthropic_model() -> str:
-    cfg = load_yaml(config_path())
-    llm = cfg.get("llm") if isinstance(cfg, dict) else None
-    model = llm.get("model") if isinstance(llm, dict) else None
-    return str(model) if isinstance(model, str) and model.strip() else DEFAULT_MODEL
+# --------------------------------------------------------------------------- key checks
+KeyStatus = Literal["ok", "invalid", "unreachable", "no_quota", "location"]
 
 
-ANTHROPIC_NO_CREDIT = ("Anthropic hesabınızda kredi yok. Anahtar sayfasının sol menüsündeki 'Billing' "
-                       "bölümünden kredi yükleyin (5-10 $ ile başlayabilirsiniz), sonra anahtarı "
-                       "tekrar yapıştırın.")
-ANTHROPIC_SPEND_LIMIT = ("Anahtar doğru, ama Anthropic hesabınız bu ayki kullanım sınırına ulaştı. Claude "
-                         "Console'da 'Billing' ve 'Limits' bölümlerini kontrol edin (kredi yükleyerek sınır "
-                         "yükselebilir), sonra anahtarı tekrar yapıştırın.")
-# error.details.error_code values for a 429 that is not a passing rate limit (anthropic SDK 2.20).
-_SPEND_LIMIT_CODES = frozenset({"enforced_spend_limit_reached", "contract_spend_limit_reached"})
-
-
-def _is_billing_error(exc: Any) -> bool:
-    """Whether an anthropic APIStatusError means the account cannot pay (no credit).
-
-    The SDK sets ``type`` from the response's ``error.type`` ("billing_error"); HTTP 402 is
-    PaymentRequiredError. The message text is only a fallback (its wording can change).
-    """
-    import anthropic
-
-    if isinstance(exc, anthropic.PaymentRequiredError) or getattr(exc, "type", None) == "billing_error":
-        return True
-    return "credit balance" in str(getattr(exc, "message", "")).lower()
-
-
-def validate_anthropic_key(key: str) -> str | None:
-    """None if the key works (and the account has credit), else a Turkish explanation."""
-    import anthropic
-
-    client = anthropic.Anthropic(api_key=key, max_retries=2, timeout=120)
-    model = _anthropic_model()
-    try:
-        # A tiny real request: proves the key, the model access and the credit balance.
-        client.messages.create(
-            model=model,
-            max_tokens=128,
-            output_config={"effort": "low"},
-            messages=[{"role": "user", "content": "Reply with: ok"}],
-        )
-    except anthropic.AuthenticationError:
-        return "Anahtar geçersiz. Tamamını (sk-ant-... ile başlar) kopyaladığınızdan emin olun."
-    except anthropic.RateLimitError as exc:
-        if getattr(exc, "error_code", None) in _SPEND_LIMIT_CODES:
-            return ANTHROPIC_SPEND_LIMIT
-        return None  # the key is valid; the account is only rate limited right now
-    except anthropic.APIStatusError as exc:
-        if _is_billing_error(exc):
-            return ANTHROPIC_NO_CREDIT
-        if isinstance(exc, anthropic.PermissionDeniedError):
-            return f"Bu anahtarın {model} modeline erişimi yok: {exc.message}"
-        if isinstance(exc, anthropic.NotFoundError):
-            return f"'{model}' modeli bulunamadı; config.yaml içindeki llm.model değerini kontrol edin."
-        if isinstance(exc, anthropic.BadRequestError):
-            return f"Anthropic isteği reddetti: {exc.message}"
-        if exc.status_code >= 500:
-            return None  # a server-side hiccup after the key was accepted
-        return f"Anthropic hatası ({exc.status_code}): {exc.message}"
-    except anthropic.APIConnectionError:
-        return "Anthropic'e bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin."
-    return None
-
-
-def anthropic_step(repo: str, have: set[str]) -> None:
-    step_title(4, "Claude (Anthropic) API anahtarı: senaryoları yazar")
-    if keep_existing(ANTHROPIC_SECRET, have):
-        return
-    info("1) Açılan sayfada giriş yapın (hesabınız yoksa oluşturun).")
-    info("2) Sol menüdeki 'Billing' bölümünden kredi yükleyin (video başına yaklaşık 0,2-0,35 $).")
-    info("3) 'Create Key' deyin, anahtarı kopyalayın ve buraya yapıştırın.")
-    open_url(URL_ANTHROPIC_KEYS)
-    while True:
-        key = ask_secret("Anthropic API anahtarı (sk-ant-...)")
-        if not key:
-            info("Bu anahtar zorunlu (videoların metnini Claude yazıyor). Yapıştırıp Enter'a basın.")
-            continue
-        if not key.startswith("sk-ant-"):
-            warn("Anthropic anahtarları genellikle 'sk-ant-' ile başlar; yine de deneniyor.")
-        info("Anahtar test ediliyor...")
-        problem = validate_anthropic_key(key)
-        if problem is None:
-            ok("Anthropic anahtarı çalışıyor")
-            set_secret(repo, ANTHROPIC_SECRET, key, have)
-            return
-        fail(problem)
-
-
-# --------------------------------------------------------------------------- step 5: stock footage
 @dataclass(frozen=True)
 class KeyCheck:
-    """Result of an online key check. Messages never contain the key or the request URL."""
+    """Result of an online key check. Messages never contain the key or the request URL.
 
-    status: Literal["ok", "invalid", "unreachable"]
+    ``ok`` may carry a note in ``message``. ``unreachable``: the key could not be checked.
+    ``no_quota`` / ``location``: the key is valid but Google does not serve it for free / here.
+    """
+
+    status: KeyStatus
     message: str = ""
 
 
@@ -1200,6 +1703,268 @@ def _request_failure(service: str, exc: Exception) -> KeyCheck:
     return KeyCheck("unreachable", f"{service}: {reason}.")
 
 
+# What to ask when a key could not be accepted as it is: (question, default answer).
+_SAVE_ANYWAY: dict[str, tuple[str, bool]] = {
+    "unreachable": ("Anahtar doğrulanamadı. Yine de kaydedilsin mi?", False),
+    "no_quota": ("Anahtar yine de kaydedilsin mi? (ücretsiz kullanım açılmazsa videolar yazılamaz)", False),
+    "location": ("Anahtar yine de kaydedilsin mi?", True),
+}
+
+
+def _ask_and_store_key(repo: str, have: set[str], *, secret: str, service: str, prompt: str,
+                       kind: SecretKind, validate: Callable[[str], KeyCheck], required: bool = False,
+                       usual_prefixes: tuple[str, ...] = ()) -> bool:
+    """Ask for a key until it validates (or, unless required, the user leaves it empty).
+
+    True if a key was stored.
+    """
+    while True:
+        key = ask_secret(prompt, kind)
+        if not key:
+            if not required:
+                return False
+            info(f"Bu anahtar zorunlu. {service} sayfasında anahtarı kopyalayın, sonra burada yapıştırıp "
+                 "Enter'a basın (ya da kopyaladıktan sonra yalnızca Enter'a basın).")
+            continue
+        if _belongs_to_another_kind(key, kind):
+            fail(f"Bu, başka bir hizmetin anahtarı (ör. Gemini anahtarı); burada {service} anahtarı gerekiyor.")
+            info("Anahtar gönderilmedi. Doğru anahtarı kopyalayıp tekrar deneyin.")
+            continue
+        if usual_prefixes and not key.startswith(usual_prefixes):
+            shown = " veya ".join(f"'{p}'" for p in usual_prefixes)
+            warn(f"{service} anahtarları genellikle {shown} ile başlar; yine de deneniyor.")
+        info("Anahtar test ediliyor...")
+        result = validate(key)
+        if result.status == "ok":
+            ok(f"{service} anahtarı çalışıyor")
+            if result.message:
+                info(result.message)
+            set_secret(repo, secret, key, have)
+            return True
+        fail(result.message)
+        offer = _SAVE_ANYWAY.get(result.status)
+        if offer is not None and ask_yes(*offer):
+            set_secret(repo, secret, key, have)
+            return True
+
+
+# --------------------------------------------------------------------------- step 4: Gemini
+@dataclass(frozen=True)
+class GoogleError:
+    """The parts of a Google API error body ({"error": {...}}) the key check looks at."""
+
+    status: str = ""
+    message: str = ""
+    reasons: frozenset[str] = frozenset()
+    quota_values: tuple[str, ...] = ()
+
+    def text(self, key: str) -> str:
+        """Google's message, safe to print: one short line, the key masked (it never holds it)."""
+        line = " ".join(self.message.replace(key, "***").split())
+        return line[:300] + ("..." if len(line) > 300 else "")
+
+
+def _google_error(resp: Any) -> GoogleError:
+    try:
+        data = resp.json()
+    except ValueError:
+        return GoogleError()
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return GoogleError()
+    reasons: set[str] = set()
+    quota_values: list[str] = []
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        if isinstance(detail.get("reason"), str):
+            reasons.add(detail["reason"])
+        for violation in detail.get("violations") or []:
+            if isinstance(violation, dict) and violation.get("quotaValue") is not None:
+                quota_values.append(str(violation["quotaValue"]))
+    return GoogleError(str(error.get("status") or ""), str(error.get("message") or ""),
+                       frozenset(reasons), tuple(quota_values))
+
+
+# "limit: 0" (not "limit: 0.5" or "limit: 05") marks a model without any free quota for this
+# project or region; the same test Google's gemini-cli uses.
+_ZERO_LIMIT = re.compile(r"limit:\s*0(?!\d|\.\d)")
+
+GEMINI_INVALID = ("Gemini anahtarı geçersiz. AI Studio'daki anahtarın TAMAMINI yeniden kopyalayıp "
+                  "yapıştırın (baştan veya sondan bir parça eksik kalmış olabilir). Olmazsa orada yeni "
+                  "bir anahtar oluşturun.")
+GEMINI_NO_QUOTA = ("Anahtar doğru, ama Google bu hesaba ücretsiz kullanım hakkı vermiyor (Google'ın yanıtı: "
+                   "'limit: 0'). Bu genelde hesabın veya bulunduğunuz ülkenin ücretsiz kullanıma uygun "
+                   "olmamasından kaynaklanır. Yapabilecekleriniz: AI Studio'da anahtar oluştururken YENİ bir "
+                   "proje seçip yeni bir anahtar alın; olmazsa başka bir Google hesabıyla deneyin. "
+                   "Faturalandırma (billing) EKLEMEYİN: o zaman kullanım ücretli olur.")
+GEMINI_LOCATION = ("Google, Gemini API'yi şu an bağlandığınız yerden kullandırmıyor ('User location is not "
+                   "supported'). VPN veya proxy açıksa kapatıp tekrar deneyin. Videolar GitHub'ın "
+                   "sunucularında yazıldığı için anahtar orada çalışabilir.")
+
+
+def _gemini_trouble(error: GoogleError) -> KeyCheck | None:
+    """no_quota / location for errors that do not depend on the request, else None."""
+    lowered = error.message.lower()
+    if (_ZERO_LIMIT.search(lowered) or "0" in error.quota_values
+            or "free tier is not available" in lowered):
+        return KeyCheck("no_quota", GEMINI_NO_QUOTA)
+    if "location is not supported" in lowered:
+        return KeyCheck("location", GEMINI_LOCATION)
+    return None
+
+
+def _gemini_headers(key: str) -> dict[str, str]:
+    # The key goes in a header: a URL could end up in an error message or a log.
+    return {"x-goog-api-key": key}
+
+
+def _gemini_probe(key: str) -> KeyCheck | None:
+    """One tiny generateContent call; a KeyCheck only for a problem it proves, else None.
+
+    The model list shows that the key is valid, but not whether the account gets any free
+    quota (then the answer is HTTP 429 with "limit: 0") or whether Google serves the API
+    where the user is ("User location is not supported").
+    """
+    import requests
+
+    body: dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": "Reply with one word: OK"}]}],
+                            "generationConfig": {"maxOutputTokens": 16}}
+    try:
+        resp = requests.post(f"{URL_GEMINI_API}/models/{GEMINI_PROBE_MODEL}:generateContent",
+                             headers=_gemini_headers(key), json=body, timeout=(10, 60))
+    except Exception:  # never shown: a network problem here says nothing about the key
+        return None
+    if resp.status_code == 200:
+        return None
+    error = _google_error(resp)
+    trouble = _gemini_trouble(error)
+    if trouble is not None:
+        return trouble
+    if resp.status_code in (401, 403) or "API_KEY_INVALID" in error.reasons:
+        return KeyCheck("invalid", GEMINI_INVALID)
+    return None  # busy (429), server trouble (5xx), a renamed test model (404): the key is fine
+
+
+def validate_gemini_key(key: str) -> KeyCheck:
+    """Check a Gemini API key: list the models, then make one tiny request (no key in any URL)."""
+    import requests
+
+    try:
+        resp = requests.get(f"{URL_GEMINI_API}/models", params={"pageSize": 1000},
+                            headers=_gemini_headers(key), timeout=(10, 30))
+    except Exception as exc:  # never show the exception text next to a key
+        return _request_failure("Gemini", exc)
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            return KeyCheck("unreachable", "Google'dan beklenmeyen bir yanıt geldi.")
+        problem = _gemini_probe(key)
+        if problem is not None:
+            return problem
+        names = {str(m.get("name", "")).removeprefix("models/") for m in models if isinstance(m, dict)}
+        if GEMINI_PREFERRED_MODEL in names:
+            return KeyCheck("ok")
+        return KeyCheck("ok", f"Not: {GEMINI_PREFERRED_MODEL} modeli bu anahtarın model listesinde "
+                              "görünmüyor; senaryolar başka bir Gemini modeliyle yazılabilir.")
+    if resp.status_code == 429:
+        return KeyCheck("ok", "Anahtar çalışıyor; Google şu an yoğun (veya dakikalık sınır doldu). Sorun değil.")
+    error = _google_error(resp)
+    trouble = _gemini_trouble(error)
+    if trouble is not None:
+        return trouble
+    if resp.status_code in (401, 403) or (resp.status_code == 400 and (
+            any(r.startswith("API_KEY_") for r in error.reasons) or "api key" in error.message.lower())):
+        return KeyCheck("invalid", GEMINI_INVALID)
+    if 400 <= resp.status_code < 500:
+        detail = error.text(key)
+        return KeyCheck("unreachable", f"Gemini anahtarı doğrulanamadı (HTTP {resp.status_code})"
+                                       + (f": {detail}" if detail else "."))
+    return KeyCheck("unreachable", f"Google şu an yanıt vermiyor (HTTP {resp.status_code}).")
+
+
+def gemini_step(repo: str, have: set[str]) -> None:
+    step_title(4, "Gemini API anahtarı (ücretsiz): senaryoları yazar")
+    if not keep_existing(GEMINI_SECRET, have):
+        info("Videoların metnini Google'ın yapay zekâsı Gemini yazar. Anahtar ÜCRETSİZDİR, kredi kartı gerekmez.")
+        info("1) Açılan sayfada Google hesabınızla giriş yapın (YouTube kanalınızın hesabı da olabilir).")
+        info("2) Kullanım şartlarını onaylamanız istenirse onaylayın.")
+        info("3) API anahtarı oluşturan düğmeye basın ('Create API key' / 'API anahtarı oluştur'; yazısı")
+        info("   biraz farklı olabilir). Proje sorulursa YENİ bir proje oluşturun (ör. 'ytauto-gemini').")
+        warn("   Faturalandırması (billing) açık bir proje SEÇMEYİN (ör. daha önce Google Cloud deneme")
+        warn("   sürümü veya ödeme için kullandığınız bir proje): o projede Gemini kullanımı ücretli olur.")
+        info("4) Oluşan anahtarı kopyalayın (yanındaki kopyala simgesi) ve buraya yapıştırın.")
+        warn("ÖNEMLİ: Faturalandırma hesabı (billing) EKLEMEYİN, 'Upgrade' / 'Set up billing' düğmelerine")
+        warn("BASMAYIN. Eklenirse kullanım ücretli olabilir; eklemediğiniz sürece ücret çıkmaz.")
+        info("Not: Ücretsiz kullanımda Google, gönderilen istekleri ve yanıtları ürünlerini geliştirmek için")
+        info("kullanabilir. Herkese açık video metinleri için bu sorun değildir.")
+        open_url(URL_GEMINI_KEYS)
+        _ask_and_store_key(repo, have, secret=GEMINI_SECRET, service="Gemini", kind="gemini",
+                           prompt="Gemini API anahtarı", validate=validate_gemini_key, required=True,
+                           usual_prefixes=("AIza", "AQ."))
+    claude_key_step(repo, have)
+
+
+def claude_listed_in_config() -> bool:
+    """Whether config.yaml lists "anthropic" in llm.providers (Claude is used only then).
+
+    Without a readable list, ytauto's default applies: Gemini alone.
+    """
+    cfg = load_yaml(config_path())
+    llm = cfg.get("llm") if isinstance(cfg, dict) else None
+    providers = llm.get("providers") if isinstance(llm, dict) else None
+    if isinstance(providers, str):
+        providers = [providers]
+    if not isinstance(providers, list):
+        return False
+    return any(isinstance(p, str) and p.strip().lower() == "anthropic" for p in providers)
+
+
+def claude_key_step(repo: str, have: set[str]) -> None:
+    """An old (paid) Claude key on GitHub: offer to delete it (the default answer is yes).
+
+    Installations made before Gemini needed this key. Kept, it costs nothing as long as
+    config.yaml does not list "anthropic"; it is still safest to delete it.
+    """
+    if ANTHROPIC_SECRET not in have:
+        return
+    blank()
+    info(f"GitHub'da eski bir {ANTHROPIC_SECRET} (Claude) anahtarı kayıtlı. Claude ÜCRETLİDİR; senaryoları")
+    info("artık ücretsiz Gemini yazdığı için bu anahtara gerek yok.")
+    if ask_yes("Ücretli Claude anahtarı GitHub'dan silinsin mi?", True):
+        proc = gh(["secret", "delete", ANTHROPIC_SECRET, "--repo", repo, "--app", "actions"], check=False)
+        if proc.returncode == 0:
+            have.discard(ANTHROPIC_SECRET)
+            ok(f"{ANTHROPIC_SECRET} GitHub'dan silindi; Claude artık hiç kullanılamaz.")
+            return
+        fail(f"{ANTHROPIC_SECRET} silinemedi: {_tail(redact(_output(proc)), 300)}")
+    claude_key_warning(repo)
+
+
+def claude_key_warning(repo: str) -> None:
+    """The old Claude key stays on GitHub: when it can cost money and how to delete it."""
+    page = f"https://github.com/{repo}/settings/secrets/actions"
+    if claude_listed_in_config():
+        warn(f"{ANTHROPIC_SECRET} GitHub'da duruyor ve config.yaml'da llm.providers listesinde 'anthropic' var:")
+        warn("Gemini bir videoyu yazamadığında (ör. günlük ücretsiz kota dolunca) senaryoyu Claude yazar ve")
+        warn("bu ÜCRETLİDİR. Tamamen ücretsiz olsun istiyorsanız anahtarı silin (sihirbazı tekrar çalıştırıp")
+        warn(f"'e' deyin ya da {page} sayfasında {ANTHROPIC_SECRET} satırındaki çöp kutusu simgesine basın).")
+    else:
+        info(f"{ANTHROPIC_SECRET} GitHub'da duruyor ama kullanılmıyor (config.yaml'da llm.providers listesinde")
+        info("'anthropic' yok). Silmek isterseniz sihirbazı tekrar çalıştırıp 'e' deyin ya da")
+        info(f"{page} sayfasında {ANTHROPIC_SECRET} satırındaki çöp kutusu simgesine basın.")
+
+
+def claude_may_cost_money(have: set[str]) -> bool:
+    """Whether the runs can call Claude (paid): its key is on GitHub and config.yaml lists it."""
+    return ANTHROPIC_SECRET in have and claude_listed_in_config()
+
+
+# --------------------------------------------------------------------------- step 5: stock footage
 def validate_pixabay_key(key: str) -> KeyCheck:
     """Check a Pixabay key with one small image search (the key travels in the query string)."""
     import requests
@@ -1240,25 +2005,6 @@ def validate_pexels_key(key: str) -> KeyCheck:
     return KeyCheck("unreachable", f"Pexels şu an yanıt vermiyor (HTTP {resp.status_code}).")
 
 
-def _ask_and_store_key(repo: str, have: set[str], *, secret: str, service: str,
-                       prompt: str, validate: Callable[[str], KeyCheck]) -> bool:
-    """Ask for a key until it validates (or the user leaves it empty). True if stored."""
-    while True:
-        key = ask_secret(prompt)
-        if not key:
-            return False
-        info("Anahtar test ediliyor...")
-        result = validate(key)
-        if result.status == "ok":
-            ok(f"{service} anahtarı çalışıyor")
-            set_secret(repo, secret, key, have)
-            return True
-        fail(result.message)
-        if result.status == "unreachable" and ask_yes("Anahtar doğrulanamadı. Yine de kaydedilsin mi?", False):
-            set_secret(repo, secret, key, have)
-            return True
-
-
 def pixabay_step(repo: str, have: set[str]) -> None:
     if keep_existing(PIXABAY_SECRET, have):
         return
@@ -1273,7 +2019,7 @@ def pixabay_step(repo: str, have: set[str]) -> None:
     info("   Yalnızca o değeri kopyalayın. Görmüyorsanız sayfanın üstünden giriş yapıp sayfayı yenileyin.")
     open_url(URL_PIXABAY_API_DOCS)
     while True:
-        if _ask_and_store_key(repo, have, secret=PIXABAY_SECRET, service="Pixabay",
+        if _ask_and_store_key(repo, have, secret=PIXABAY_SECRET, service="Pixabay", kind="pixabay",
                               prompt="Pixabay API anahtarı (atlamak için boş bırakıp Enter)",
                               validate=validate_pixabay_key):
             return
@@ -1292,7 +2038,7 @@ def pexels_step(repo: str, have: set[str]) -> None:
     if PEXELS_SECRET not in have and not ask_yes("Elinizde eski bir Pexels API anahtarı var mı?", default=False):
         info("Pexels atlandı (sorun değil; Pixabay yeterli).")
         return
-    if not _ask_and_store_key(repo, have, secret=PEXELS_SECRET, service="Pexels",
+    if not _ask_and_store_key(repo, have, secret=PEXELS_SECRET, service="Pexels", kind="pexels",
                               prompt="Pexels API anahtarı (vazgeçmek için boş bırakıp Enter)",
                               validate=validate_pexels_key):
         info("Pexels atlandı.")
@@ -1687,10 +2433,18 @@ def set_niche(niche: str, path: Path | None = None) -> bool:
     not have the expected shape.
     """
     path = path or config_path()
+    new_text = _replace_niche(path.read_bytes().decode("utf-8"), niche)
+    if new_text is None:
+        return False
+    path.write_bytes(new_text.encode("utf-8"))
+    return True
+
+
+def _replace_niche(raw: str, niche: str) -> str | None:
+    """``raw`` (config.yaml text) with channel.niche set to ``niche``; None if not possible or unchanged."""
     value = clean_niche(niche)
     if not value:
-        return False
-    raw = path.read_bytes().decode("utf-8")
+        return None
     lines = raw.splitlines(keepends=True)
     section = None
     for index, line in enumerate(lines):
@@ -1706,13 +2460,10 @@ def set_niche(niche: str, path: Path | None = None) -> bool:
             continue
         new_body = f'{m.group("head")}"{value}"{m.group("tail") or ""}'
         if new_body == body:
-            return False
+            return None
         new_text = "".join(lines[:index]) + new_body + ending + "".join(lines[index + 1:])
-        if not _niche_edit_is_safe(raw, new_text, value):
-            return False
-        path.write_bytes(new_text.encode("utf-8"))
-        return True
-    return False
+        return new_text if _niche_edit_is_safe(raw, new_text, value) else None
+    return None
 
 
 def _niche_edit_is_safe(old_text: str, new_text: str, niche: str) -> bool:
@@ -1854,7 +2605,8 @@ def open_file(path: Path) -> None:
         pass
 
 
-def download_and_open(repo: str, run_id: str) -> None:
+def download_and_open(repo: str, run_id: str) -> Path:
+    """Download the run's files (the video and run.log) and open the video. Returns the folder."""
     dest = ROOT / "output" / f"deneme-{run_id}"
     videos = sorted(dest.rglob("*.mp4")) if dest.is_dir() else []
     for attempt in range(1, 4):
@@ -1873,6 +2625,32 @@ def download_and_open(repo: str, run_id: str) -> None:
     else:
         warn("Video indirilemedi. Çalıştırma sayfasının altındaki 'Artifacts' bölümünden indirebilirsiniz")
         warn("(video dosyası 1 gün saklanır).")
+    return dest
+
+
+# What ytauto writes when a paid provider (Claude) answered: result.json's "script_paid"
+# and, in run.log, the line of the finished script ("Script ready (Claude, ...").
+PAID_SCRIPT_LOG_MARKER = "Script ready (Claude,"
+
+
+def paid_script_used(folder: Path) -> bool:
+    """Whether the downloaded files of a run show that Claude (paid) wrote a script."""
+    if not folder.is_dir():
+        return False
+    for result in folder.rglob("result.json"):
+        try:
+            data = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("script_paid") is True:
+            return True
+    for log in folder.rglob("run.log"):
+        try:
+            if PAID_SCRIPT_LOG_MARKER in log.read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _watch_run(repo: str, run_id: str) -> tuple[int, dict[str, Any]]:
@@ -1898,7 +2676,7 @@ def test_run(repo: str) -> TrialOutcome:
     """Make a Short on GitHub without uploading it, then download and open the video."""
     blank()
     info("Şimdi GitHub'da bir deneme Shorts videosu üretilecek (YouTube'a YÜKLENMEZ).")
-    info("5-10 dakika sürer (Claude ücreti yaklaşık 0,1-0,2 $); bitince video bilgisayarınıza inip açılır.")
+    info("5-10 dakika sürer ve ücretsizdir; bitince video bilgisayarınıza inip açılır.")
     if not ask_yes("Deneme videosu üretilsin mi?", True):
         return "skipped"
     # Runs created after this moment are ours; 60 s of slack for clock differences.
@@ -1915,8 +2693,16 @@ def test_run(repo: str) -> TrialOutcome:
         raise
     conclusion = details.get("conclusion")
     if code == 0 or conclusion == "success":
+        folder = download_and_open(repo, run_id)
+        if paid_script_used(folder):
+            blank()
+            fail("Deneme videosu üretildi ama senaryosunu Gemini değil, ÜCRETLİ Claude yazdı: Gemini çalışmadı")
+            fail("ve bu deneme ücretlendirildi.")
+            info(f"Nedenini {folder} klasöründeki run.log dosyasında 'Gemini' geçen satırlarda görebilirsiniz.")
+            info("Sihirbazı tekrar çalıştırıp Gemini anahtarını değiştirin ve ücretli Claude anahtarını silin.")
+            info("Ekran görüntüsünü Claude'a gönderirseniz ne yapmanız gerektiğini söyler.")
+            return "failed"
         ok("Deneme çalıştırması başarılı.")
-        download_and_open(repo, run_id)
         return "passed"
     blank()
     if details.get("status") != "completed":
@@ -2000,13 +2786,26 @@ def summary(repo: str, outcome: TrialOutcome, have: set[str]) -> None:
         warn("Stok görüntü anahtarı yok: videolarda renkli arka plan kullanılacak. Pixabay")
         warn("anahtarı eklemek için sihirbazı tekrar çalıştırın.")
     blank()
+    if claude_may_cost_money(have):
+        warn("MALİYET: Ücret çıkabilir. Ücretli Claude anahtarı GitHub'da duruyor ve config.yaml onu yedek")
+        warn("     olarak kullanıyor: Gemini bir videoyu yazamazsa senaryoyu Claude yazar ve bu ücretlendirilir.")
+        claude_key_warning(repo)
+        info("     Geri kalanı ücretsiz: Gemini'nin ücretsiz kullanımı, Pixabay ve public repoda GitHub Actions.")
+    else:
+        ok("MALİYET: Bu kurulumla aylık ücret 0: Gemini'nin ücretsiz kullanımı, Pixabay (ücretsiz) ve")
+        info("     public repoda GitHub Actions (ücretsiz; private repoda ayda yaklaşık 2.000 dakika ücretsiz).")
+        if ANTHROPIC_SECRET in have:
+            claude_key_warning(repo)
+    info("     Google AI Studio'da faturalandırma (billing) EKLEMEYİN; eklerseniz kullanım ücretli olabilir.")
+    info("     Ücretsiz kullanımda Google, gönderilen istekleri ve yanıtları ürünlerini geliştirmek için")
+    info("     kullanabilir (herkese açık video metinleri için sorun değil).")
+    blank()
     warn("ÖNEMLİ: Google, yeni API projelerinden yüklenen videoları, proje denetimden geçene kadar")
     warn("'Gizli' (private) olarak kilitler; bu kilit YouTube Studio'dan kaldırılamaz. Kilidi kaldırmak")
     warn(f"için denetim (audit) başvurusu yapın: {URL_YT_AUDIT}")
     warn("Denetim haftalar sürebilir ve Google başvuruyu reddedebilir.")
-    warn("PARA: Denetim onaylanana kadar zamanlama çalışmaya devam eder; her video yine Claude kredisi")
-    warn("harcar (varsayılan zamanlamayla ayda yaklaşık 25-40 $) ama kimse göremez. Bunu istemezseniz")
-    warn("GitHub'da Actions -> 'YouTube video' -> '...' -> 'Disable workflow' ile durdurun.")
+    warn("Denetim onaylanana kadar zamanlama çalışmaya devam eder: videolar üretilir ama kimse göremez.")
+    warn("Bunu istemezseniz GitHub'da Actions -> 'YouTube video' -> '...' -> 'Disable workflow' ile durdurun.")
     warn("Ne yapabileceğiniz README'de, 'KRİTİK UYARILAR' bölümünde anlatılıyor.")
     warn(f"Özel küçük resimler ve 15 dakikadan uzun videolar için kanalınızı telefonla doğrulayın: {URL_YT_VERIFY}")
     blank()
@@ -2034,13 +2833,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return code
         _print(_c("1", "\n  ytauto: otomatik YouTube kanalı kurulumu"))
         info("Sihirbaz her şeyi kendisi yapar; sizden yalnızca giriş yapmanız ve anahtarları")
-        info("yapıştırmanız istenir. İstediğiniz an Ctrl+C ile çıkabilir, sonra sihirbazı tekrar")
-        info("çalıştırıp kaldığınız yerden devam edebilirsiniz.")
+        info("yapıştırmanız istenir. Gereken her şey ücretsizdir; hiçbir yere kredi kartı girmeyeceksiniz.")
+        info("İstediğiniz an Ctrl+C ile çıkabilir, sonra sihirbazı tekrar çalıştırıp kaldığınız yerden")
+        info("devam edebilirsiniz.")
         check_tools()
         login = github_login()
         repo = setup_repo(login)
         have = existing_secrets(repo)
-        anthropic_step(repo, have)
+        gemini_step(repo, have)
         stock_footage_step(repo, have)
         youtube_step(repo, have)
         niche_step(repo)
